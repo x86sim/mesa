@@ -339,45 +339,59 @@ d3d12_enable_gpu_validation(struct util_dl_library *d3d12_mod, ID3D12DeviceFacto
    }
 }
 
+static bool
+d3d12_enable_experimental_shader_models_global(struct util_dl_library *d3d12_mod)
+{
+   typedef HRESULT(WINAPI *PFN_D3D12ENABLEEXPERIMENTALFEATURES)(UINT, const IID *, void *, UINT *);
+   PFN_D3D12ENABLEEXPERIMENTALFEATURES D3D12EnableExperimentalFeatures =
+      (PFN_D3D12ENABLEEXPERIMENTALFEATURES)util_dl_get_proc_address(d3d12_mod, "D3D12EnableExperimentalFeatures");
+   if (!D3D12EnableExperimentalFeatures ||
+       FAILED(D3D12EnableExperimentalFeatures(1, &D3D12ExperimentalShaderModels, NULL, NULL))) {
+      mesa_loge("failed to enable experimental shader models\n");
+      return false;
+   }
+   return true;
+}
+
 ID3D12Device4 *
 d3d12_create_device(struct util_dl_library *d3d12_mod, IUnknown *adapter, ID3D12DeviceFactory *factory, bool experimental_features)
 {
+   bool use_factory = factory != NULL;
+   bool need_experimental =
 #ifdef _WIN32
-   if (experimental_features)
+      experimental_features;
+#else
+      true;
 #endif
-   {
-      if (factory) {
-         if (FAILED(ID3D12DeviceFactory_EnableExperimentalFeatures(factory, 1, &D3D12ExperimentalShaderModels, NULL, NULL))) {
-            mesa_loge("failed to enable experimental shader models\n");
-            return NULL;
-         }
-      } else {
-         typedef HRESULT(WINAPI *PFN_D3D12ENABLEEXPERIMENTALFEATURES)(UINT, const IID *, void *, UINT *);
-         PFN_D3D12ENABLEEXPERIMENTALFEATURES D3D12EnableExperimentalFeatures =
-            (PFN_D3D12ENABLEEXPERIMENTALFEATURES)util_dl_get_proc_address(d3d12_mod, "D3D12EnableExperimentalFeatures");
-         if (!D3D12EnableExperimentalFeatures ||
-             FAILED(D3D12EnableExperimentalFeatures(1, &D3D12ExperimentalShaderModels, NULL, NULL))) {
-            mesa_loge("failed to enable experimental shader models\n");
-            return NULL;
-         }
+
+   ID3D12Device4 *dev = NULL;
+   if (use_factory) {
+      if (need_experimental &&
+          FAILED(ID3D12DeviceFactory_EnableExperimentalFeatures(factory, 1, &D3D12ExperimentalShaderModels, NULL, NULL))) {
+         mesa_logw("ID3D12DeviceFactory::EnableExperimentalFeatures failed, falling back to global D3D12CreateDevice\n");
+         use_factory = false;
       }
    }
 
-   ID3D12Device4 *dev;
-   if (factory) {
+   if (use_factory) {
       ID3D12DeviceFactory_SetFlags(factory, D3D12_DEVICE_FACTORY_FLAG_ALLOW_RETURNING_EXISTING_DEVICE |
                                             D3D12_DEVICE_FACTORY_FLAG_ALLOW_RETURNING_INCOMPATIBLE_EXISTING_DEVICE);
       if (FAILED(ID3D12DeviceFactory_CreateDevice(factory, adapter, D3D_FEATURE_LEVEL_11_0,
                                                   &IID_ID3D12Device4,
                                                   (void **)&dev))) {
-         mesa_loge("ID3D12DeviceFactory::CreateDevice failed\n");
-         return NULL;
+         mesa_logw("ID3D12DeviceFactory::CreateDevice failed, falling back to global D3D12CreateDevice\n");
+         dev = NULL;
+         use_factory = false;
       }
-   } else {
-      typedef HRESULT(WINAPI *PFN_D3D12CREATEDEVICE)(IUnknown *, D3D_FEATURE_LEVEL, REFIID, void **);
-      PFN_D3D12CREATEDEVICE D3D12CreateDevice;
+   }
 
-      D3D12CreateDevice = (PFN_D3D12CREATEDEVICE)util_dl_get_proc_address(d3d12_mod, "D3D12CreateDevice");
+   if (!use_factory) {
+      if (need_experimental && !d3d12_enable_experimental_shader_models_global(d3d12_mod))
+         return NULL;
+
+      typedef HRESULT(WINAPI *PFN_D3D12CREATEDEVICE)(IUnknown *, D3D_FEATURE_LEVEL, REFIID, void **);
+      PFN_D3D12CREATEDEVICE D3D12CreateDevice =
+         (PFN_D3D12CREATEDEVICE)util_dl_get_proc_address(d3d12_mod, "D3D12CreateDevice");
       if (!D3D12CreateDevice) {
          mesa_loge("failed to load D3D12CreateDevice from D3D12\n");
          return NULL;
