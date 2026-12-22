@@ -388,6 +388,7 @@ enum dxil_intr {
    DXIL_INTR_CREATE_HANDLE_FROM_HEAP = 218,
 
    DXIL_INTR_IS_HELPER_LANE = 221,
+   DXIL_INTR_QUAD_VOTE = 222,
    DXIL_INTR_SAMPLE_CMP_LEVEL = 224,
    DXIL_INTR_SAMPLE_CMP_GRAD = 254,
    DXIL_INTR_SAMPLE_CMP_BIAS = 255,
@@ -4666,6 +4667,27 @@ emit_read_invocation(struct ntd_context *ctx, nir_intrinsic_instr *intr)
 }
 
 static bool
+emit_quad_vote(struct ntd_context *ctx, nir_intrinsic_instr *intr)
+{
+   ctx->mod.feats.wave_ops = 1;
+   const struct dxil_func *func = dxil_get_function(&ctx->mod, "dx.op.quadVote", DXIL_I1);
+   const struct dxil_value *args[] = {
+      dxil_module_get_int32_const(&ctx->mod, DXIL_INTR_QUAD_VOTE),
+      get_src(ctx, intr->src, 0, nir_type_bool),
+      /* QuadVoteOpKind: Any 0, All 1 */
+      dxil_module_get_int8_const(&ctx->mod, intr->intrinsic == nir_intrinsic_quad_vote_all),
+   };
+   if (!func || !args[0] || !args[1] || !args[2])
+      return false;
+
+   const struct dxil_value *ret = dxil_emit_call(&ctx->mod, func, args, ARRAY_SIZE(args));
+   if (!ret)
+      return false;
+   store_def(ctx, &intr->def, 0, ret);
+   return true;
+}
+
+static bool
 emit_vote_eq(struct ntd_context *ctx, nir_intrinsic_instr *intr)
 {
    ctx->mod.feats.wave_ops = 1;
@@ -4995,6 +5017,9 @@ emit_intrinsic(struct ntd_context *ctx, nir_intrinsic_instr *intr)
       return emit_quad_op(ctx, intr, QUAD_READ_ACROSS_Y);
    case nir_intrinsic_quad_swap_diagonal:
       return emit_quad_op(ctx, intr, QUAD_READ_ACROSS_DIAGONAL);
+   case nir_intrinsic_quad_vote_any:
+   case nir_intrinsic_quad_vote_all:
+      return emit_quad_vote(ctx, intr);
 
    case nir_intrinsic_reduce:
    case nir_intrinsic_exclusive_scan:
@@ -6044,6 +6069,12 @@ emit_function(struct ntd_context *ctx, nir_function *func, nir_function_impl *im
       attr_values[0] = "ftz";
    else if (ctx->shader->info.float_controls_execution_mode & FLOAT_CONTROLS_DENORM_PRESERVE_FP32)
       attr_values[0] = "preserve";
+   /* A fragment entry that runs whole quads, or maximally reconverges, keeps
+    * its helper lanes in its wave operations (Shader Model 6.7's
+    * [WaveOpsIncludeHelperLanes]). */
+   if (ctx->mod.shader_kind == DXIL_PIXEL_SHADER && ctx->mod.minor_version >= 7 &&
+       (ctx->shader->info.fs.require_full_quads || ctx->shader->info.maximally_reconverges))
+      attr_keys[attr_keys[0] ? 1 : 0] = "waveops-include-helper-lanes";
 
    const struct dxil_type *void_type = dxil_module_get_void_type(&ctx->mod);
    const struct dxil_type *func_type = dxil_module_add_function_type(&ctx->mod, void_type, NULL, 0);
