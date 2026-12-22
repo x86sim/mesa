@@ -101,6 +101,27 @@ static const struct vk_instance_extension_table instance_extensions = {
    .EXT_debug_utils                          = true,
 };
 
+/* VK_KHR_shader_maximal_reconvergence and VK_KHR_shader_quad_control.
+ *
+ * Reconvergence: HLSL keeps a wave operation where the source puts it, and
+ * the lanes that reach it are those that would in the code as written; DXC
+ * moving one across control flow is a compiler bug
+ * (https://github.com/microsoft/hlsl-specs/issues/164). That is maximal
+ * reconvergence, which NIR's structured control flow and nir_to_dxil keep.
+ *
+ * Helpers: Vulkan keeps a maximally reconverging fragment's helper
+ * invocations in every group operation, and RequireFullQuadsKHR starts each
+ * quad with its four. A pixel shader always runs in whole quads, its quad
+ * operations read the helper lanes, and Shader Model 6.7's (non-optional)
+ * [WaveOpsIncludeHelperLanes] keeps them in its wave operations until the
+ * last one (nir_to_dxil sets it on such an entry). QuadAny/QuadAll are 6.7's
+ * QuadVote. */
+static bool
+dzn_physical_device_supports_quad_control(const struct dzn_physical_device *pdev)
+{
+   return pdev->options1.WaveOps && pdev->shader_model >= D3D_SHADER_MODEL_6_7;
+}
+
 static void
 dzn_physical_device_get_extensions(struct dzn_physical_device *pdev)
 {
@@ -142,6 +163,8 @@ dzn_physical_device_get_extensions(struct dzn_physical_device *pdev)
       .KHR_shader_float16_int8               = pdev->options4.Native16BitShaderOpsSupported,
       .KHR_shader_float_controls             = true,
       .KHR_shader_integer_dot_product        = true,
+      .KHR_shader_maximal_reconvergence      = dzn_physical_device_supports_quad_control(pdev),
+      .KHR_shader_quad_control               = dzn_physical_device_supports_quad_control(pdev),
       .KHR_shader_subgroup_extended_types    = true,
       .KHR_shader_terminate_invocation       = true,
       .KHR_spirv_1_4                         = true,
@@ -859,6 +882,8 @@ dzn_physical_device_get_features(const struct dzn_physical_device *pdev,
       .extendedDynamicState2LogicOp       = false,
       .extendedDynamicState2PatchControlPoints = false,
       .shaderIntegerDotProduct            = true,
+      .shaderMaximalReconvergence         = dzn_physical_device_supports_quad_control(pdev),
+      .shaderQuadControl                  = dzn_physical_device_supports_quad_control(pdev),
       .maintenance4                       = false,
       .shaderExpectAssume                 = true,
 

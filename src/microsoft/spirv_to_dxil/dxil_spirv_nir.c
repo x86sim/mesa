@@ -47,6 +47,7 @@ spirv_caps = {
    .GroupNonUniformVote = true,
    .GroupNonUniformShuffle = true,
    .GroupNonUniformQuad = true,
+   .QuadControlKHR = true,
    .GroupNonUniformArithmetic = true,
    .InputAttachmentArrayDynamicIndexingEXT = true,
    .UniformTexelBufferArrayDynamicIndexingEXT = true,
