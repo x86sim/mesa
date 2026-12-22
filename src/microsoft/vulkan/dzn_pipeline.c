@@ -2593,42 +2593,59 @@ out:
    return ret;
 }
 
+static bool
+stencil_func_reads_masks(D3D12_COMPARISON_FUNC func)
+{
+   return func != D3D12_COMPARISON_FUNC_NEVER &&
+          func != D3D12_COMPARISON_FUNC_ALWAYS;
+}
+
+/* The stencil masks the variant takes from the command buffer. Whether the
+ * stencil test is on, and the compare functions that read the compare masks,
+ * are the variant's own under VK_EXT_extended_dynamic_state (the key's), not
+ * the template's, which holds the pipeline's static ones. */
 static void
 mask_key_for_stencil_state(struct dzn_physical_device *pdev,
                            struct dzn_graphics_pipeline *pipeline,
                            const struct dzn_graphics_pipeline_variant_key *key,
                            struct dzn_graphics_pipeline_variant_key *masked_key)
 {
+   bool enable;
+   D3D12_COMPARISON_FUNC front_func, back_func;
    if (pdev->options14.IndependentFrontAndBackStencilRefMaskSupported) {
       const D3D12_DEPTH_STENCIL_DESC2 *ds_templ =
          dzn_graphics_pipeline_get_desc_template(pipeline, ds);
-      if (ds_templ && ds_templ->StencilEnable) {
-         if (ds_templ->FrontFace.StencilFunc != D3D12_COMPARISON_FUNC_NEVER &&
-             ds_templ->FrontFace.StencilFunc != D3D12_COMPARISON_FUNC_ALWAYS)
-            masked_key->stencil_test.front.compare_mask = key->stencil_test.front.compare_mask;
-         if (ds_templ->BackFace.StencilFunc != D3D12_COMPARISON_FUNC_NEVER &&
-             ds_templ->BackFace.StencilFunc != D3D12_COMPARISON_FUNC_ALWAYS)
-            masked_key->stencil_test.back.compare_mask = key->stencil_test.back.compare_mask;
-         if (pipeline->zsa.stencil_test.dynamic_write_mask) {
-            masked_key->stencil_test.front.write_mask = key->stencil_test.front.write_mask;
-            masked_key->stencil_test.back.write_mask = key->stencil_test.back.write_mask;
-         }
-      }
+      if (!ds_templ)
+         return;
+      enable = ds_templ->StencilEnable;
+      front_func = ds_templ->FrontFace.StencilFunc;
+      back_func = ds_templ->BackFace.StencilFunc;
    } else {
       const D3D12_DEPTH_STENCIL_DESC1 *ds_templ =
          dzn_graphics_pipeline_get_desc_template(pipeline, ds);
-      if (ds_templ && ds_templ->StencilEnable) {
-         if (ds_templ->FrontFace.StencilFunc != D3D12_COMPARISON_FUNC_NEVER &&
-             ds_templ->FrontFace.StencilFunc != D3D12_COMPARISON_FUNC_ALWAYS)
-            masked_key->stencil_test.front.compare_mask = key->stencil_test.front.compare_mask;
-         if (ds_templ->BackFace.StencilFunc != D3D12_COMPARISON_FUNC_NEVER &&
-             ds_templ->BackFace.StencilFunc != D3D12_COMPARISON_FUNC_ALWAYS)
-            masked_key->stencil_test.back.compare_mask = key->stencil_test.back.compare_mask;
-         if (pipeline->zsa.stencil_test.dynamic_write_mask) {
-            masked_key->stencil_test.front.write_mask = key->stencil_test.front.write_mask;
-            masked_key->stencil_test.back.write_mask = key->stencil_test.back.write_mask;
-         }
-      }
+      if (!ds_templ)
+         return;
+      enable = ds_templ->StencilEnable;
+      front_func = ds_templ->FrontFace.StencilFunc;
+      back_func = ds_templ->BackFace.StencilFunc;
+   }
+
+   if (pipeline->eds.mask & DZN_DYN_STENCIL_TEST)
+      enable = pipeline->eds.has_stencil && key->eds.stencil_test;
+   if (pipeline->eds.mask & DZN_DYN_STENCIL_OP) {
+      front_func = dzn_translate_compare_op(key->eds.front[3]);
+      back_func = dzn_translate_compare_op(key->eds.back[3]);
+   }
+   if (!enable)
+      return;
+
+   if (stencil_func_reads_masks(front_func))
+      masked_key->stencil_test.front.compare_mask = key->stencil_test.front.compare_mask;
+   if (stencil_func_reads_masks(back_func))
+      masked_key->stencil_test.back.compare_mask = key->stencil_test.back.compare_mask;
+   if (pipeline->zsa.stencil_test.dynamic_write_mask) {
+      masked_key->stencil_test.front.write_mask = key->stencil_test.front.write_mask;
+      masked_key->stencil_test.back.write_mask = key->stencil_test.back.write_mask;
    }
 }
 
