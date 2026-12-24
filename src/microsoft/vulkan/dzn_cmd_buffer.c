@@ -3547,7 +3547,7 @@ dzn_cmd_buffer_update_pipeline(struct dzn_cmd_buffer *cmdbuf, uint32_t bindpoint
 
    struct dzn_device *device = container_of(cmdbuf->vk.base.device, struct dzn_device, vk);
    ID3D12PipelineState *old_pipeline_state =
-      cmdbuf->state.pipeline ? cmdbuf->state.pipeline->state : NULL;
+      cmdbuf->state.pipeline ? cmdbuf->state.pipeline_state : NULL;
 
    uint32_t view_instance_mask = 0;
    if (cmdbuf->state.bindpoint[bindpoint].dirty & DZN_CMD_BINDPOINT_DIRTY_PIPELINE) {
@@ -3592,7 +3592,8 @@ dzn_cmd_buffer_update_pipeline(struct dzn_cmd_buffer *cmdbuf, uint32_t bindpoint
          struct dzn_graphics_pipeline *gfx =
             (struct dzn_graphics_pipeline *)pipeline;
          ID3D12GraphicsCommandList1_IASetPrimitiveTopology(cmdbuf->cmdlist, gfx->ia.topology);
-         dzn_graphics_pipeline_get_state(gfx, &cmdbuf->state.pipeline_variant);
+         cmdbuf->state.bindpoint[bindpoint].pipeline_state =
+            dzn_graphics_pipeline_get_state(gfx, &cmdbuf->state.pipeline_variant);
          if (gfx->multiview.native_view_instancing)
             view_instance_mask = gfx->multiview.view_mask;
          else
@@ -3600,14 +3601,17 @@ dzn_cmd_buffer_update_pipeline(struct dzn_cmd_buffer *cmdbuf, uint32_t bindpoint
 
          if (gfx->zsa.dynamic_depth_bias && gfx->use_gs_for_polygon_mode_point)
             cmdbuf->state.bindpoint[bindpoint].dirty |= DZN_CMD_BINDPOINT_DIRTY_SYSVALS;
+      } else {
+         cmdbuf->state.bindpoint[bindpoint].pipeline_state = pipeline->state;
       }
    }
 
-   ID3D12PipelineState *new_pipeline_state = pipeline->state;
+   ID3D12PipelineState *new_pipeline_state = cmdbuf->state.bindpoint[bindpoint].pipeline_state;
 
    if (old_pipeline_state != new_pipeline_state) {
-      ID3D12GraphicsCommandList1_SetPipelineState(cmdbuf->cmdlist, pipeline->state);
+      ID3D12GraphicsCommandList1_SetPipelineState(cmdbuf->cmdlist, new_pipeline_state);
       cmdbuf->state.pipeline = pipeline;
+      cmdbuf->state.pipeline_state = new_pipeline_state;
       if (bindpoint == VK_PIPELINE_BIND_POINT_GRAPHICS) {
          struct dzn_physical_device *pdev =
             container_of(device->vk.physical, struct dzn_physical_device, vk);

@@ -399,6 +399,7 @@ dzn_graphics_pipeline_prepare_for_variants(struct dzn_device *device,
    if (!pipeline->variants)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+   mtx_init(&pipeline->variants_lock, mtx_plain);
    return VK_SUCCESS;
 }
 
@@ -2319,6 +2320,8 @@ dzn_graphics_pipeline_destroy(struct dzn_graphics_pipeline *pipeline,
    if (!pipeline)
       return;
 
+   if (pipeline->variants)
+      mtx_destroy(&pipeline->variants_lock);
    _mesa_hash_table_destroy(pipeline->variants,
                             dzn_graphics_pipeline_delete_variant);
 
@@ -2890,6 +2893,8 @@ dzn_graphics_pipeline_get_state(struct dzn_graphics_pipeline *pipeline,
    mask_key_for_stencil_state(pdev, pipeline, key, &masked_key);
    mask_key_for_eds(pipeline, key, &masked_key);
 
+   /* Held over the compile: another draw that needs this variant has to wait for it anyway. */
+   mtx_lock(&pipeline->variants_lock);
    struct hash_entry *he =
       _mesa_hash_table_search(pipeline->variants, &masked_key);
 
@@ -2932,13 +2937,8 @@ dzn_graphics_pipeline_get_state(struct dzn_graphics_pipeline *pipeline,
       variant = he->data;
    }
 
-   if (variant->state)
-      ID3D12PipelineState_AddRef(variant->state);
+   mtx_unlock(&pipeline->variants_lock);
 
-   if (pipeline->base.state)
-      ID3D12PipelineState_Release(pipeline->base.state);
-
-   pipeline->base.state = variant->state;
    return variant->state;
 }
 
