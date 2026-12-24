@@ -2713,9 +2713,8 @@ update_stencil_state(struct dzn_physical_device *pdev,
    }
 }
 
-/* The key's extended dynamic states the pipeline takes from the command buffer
- * and that change its pipeline state: no depth or stencil states without such
- * an attachment or with the test off. The others are left zero. */
+/* The key's extended dynamic states the pipeline takes from the command buffer;
+ * the others are left zero. */
 static void
 mask_key_for_eds(const struct dzn_graphics_pipeline *pipeline,
                  const struct dzn_graphics_pipeline_variant_key *key,
@@ -2726,20 +2725,14 @@ mask_key_for_eds(const struct dzn_graphics_pipeline *pipeline,
    struct dzn_extended_dynamic_state *out = &masked_key->eds;
    if (m & DZN_DYN_CULL_MODE) out->cull_mode = k->cull_mode;
    if (m & DZN_DYN_FRONT_FACE) out->front_face = k->front_face;
-   if (pipeline->eds.has_depth) {
-      if (m & DZN_DYN_DEPTH_TEST) out->depth_test = k->depth_test;
-      if (m & DZN_DYN_DEPTH_BOUNDS_TEST) out->depth_bounds_test = k->depth_bounds_test;
-      if (!(m & DZN_DYN_DEPTH_TEST) || k->depth_test) {
-         if (m & DZN_DYN_DEPTH_WRITE) out->depth_write = k->depth_write;
-         if (m & DZN_DYN_DEPTH_COMPARE) out->depth_compare = k->depth_compare;
-      }
-   }
-   if (pipeline->eds.has_stencil) {
-      if (m & DZN_DYN_STENCIL_TEST) out->stencil_test = k->stencil_test;
-      if ((m & DZN_DYN_STENCIL_OP) && (!(m & DZN_DYN_STENCIL_TEST) || k->stencil_test)) {
-         memcpy(out->front, k->front, sizeof(out->front));
-         memcpy(out->back, k->back, sizeof(out->back));
-      }
+   if (m & DZN_DYN_DEPTH_TEST) out->depth_test = k->depth_test;
+   if (m & DZN_DYN_DEPTH_WRITE) out->depth_write = k->depth_write;
+   if (m & DZN_DYN_DEPTH_COMPARE) out->depth_compare = k->depth_compare;
+   if (m & DZN_DYN_DEPTH_BOUNDS_TEST) out->depth_bounds_test = k->depth_bounds_test;
+   if (m & DZN_DYN_STENCIL_TEST) out->stencil_test = k->stencil_test;
+   if (m & DZN_DYN_STENCIL_OP) {
+      memcpy(out->front, k->front, sizeof(out->front));
+      memcpy(out->back, k->back, sizeof(out->back));
    }
    if (m & DZN_DYN_DEPTH_BIAS_ENABLE) out->depth_bias = k->depth_bias;
    if (m & DZN_DYN_RASTERIZER_DISCARD) out->rasterizer_discard = k->rasterizer_discard;
