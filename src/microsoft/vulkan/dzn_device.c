@@ -2727,6 +2727,19 @@ dzn_device_create(struct dzn_physical_device *pdev,
 
    IUnknown_QueryInterface(device->dev, &IID_ID3D12DeviceConfiguration, (void **)&device->dev_config);
 
+   /* The Intel driver first compiles a pipeline quickly and optimizes it later, on threads of its own. The blob kept
+    * in the disk cache (dzn_pipeline_create_pso) is the quick one, so every process that loaded it had it optimized
+    * again: 38 s of CPU time in each boot of an iPhone simulator with five apps opened, most of what x86sim's Metal
+    * helper used. Without background work the driver compiles once, and that is what is kept. D3D12 documents this
+    * mode as one for developer mode; under WSL it is accepted without it, and a refusal changes nothing.
+    */
+   ID3D12Device6 *dev6;
+   if (pdev->pso_cache && SUCCEEDED(ID3D12Device1_QueryInterface(device->dev, &IID_ID3D12Device6, (void **)&dev6))) {
+      (void)ID3D12Device6_SetBackgroundProcessingMode(dev6, D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
+                                                      D3D12_MEASUREMENTS_ACTION_COMMIT_RESULTS, NULL, NULL);
+      ID3D12Device6_Release(dev6);
+   }
+
    result = dzn_meta_init(device);
    if (result != VK_SUCCESS) {
       dzn_device_destroy(device, pAllocator);
