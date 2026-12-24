@@ -688,6 +688,7 @@ struct dzn_graphics_pipeline_variant {
 
 struct dzn_cmd_buffer_state {
    const struct dzn_pipeline *pipeline;
+   ID3D12PipelineState *pipeline_state; /* the one set for it */
    struct dzn_descriptor_heap *heaps[NUM_POOL_TYPES];
    struct dzn_graphics_pipeline_variant_key pipeline_variant;
    struct {
@@ -731,6 +732,8 @@ struct dzn_cmd_buffer_state {
    uint32_t dirty;
    struct {
       struct dzn_pipeline *pipeline;
+      /* its state: a graphics pipeline's is the variant of this command buffer's states */
+      ID3D12PipelineState *pipeline_state;
       ID3D12RootSignature *root_sig;
       struct dzn_descriptor_state desc_state;
       uint32_t dirty;
@@ -1140,6 +1143,7 @@ struct dzn_graphics_pipeline {
    } templates;
 
    struct hash_table *variants;
+   mtx_t variants_lock;
 
    ID3D12CommandSignature *indirect_cmd_sigs[DZN_NUM_INDIRECT_DRAW_CMD_SIGS];
    struct hash_table *custom_stride_cmd_sigs;
