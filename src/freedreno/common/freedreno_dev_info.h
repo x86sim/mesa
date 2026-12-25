@@ -225,6 +225,9 @@ struct fd_dev_info {
 
       bool has_lpac;
 
+      /* Separate bin visibility pipe for concurrent binning. */
+      bool has_bv;
+
       /* True if getfiberid, getlast.w8, brcst.active, and quad_shuffle
        * instructions are supported which are necessary to support
        * subgroup quad and arithmetic operations.
@@ -236,6 +239,7 @@ struct fd_dev_info {
 
       bool has_dp2acc;
       bool has_dp4acc;
+      bool has_mad32_bf16;
 
       /* LRZ fast-clear works on all gens, however blob disables it on
        * gen1 and gen2. We also elect to disable fast-clear on these gens
@@ -604,6 +608,8 @@ struct fd_dev_info {
       /* Set RB_DBG_ECO_CNTL b24 for 2d blits
        */
       bool QCTDD04536579 : 1;
+      /* PREDE must not be immediately followed by (jp)(ss) or (jp)(sy). */
+      bool QCTDD04741152_prede_jp_sync : 1;
       /* Two back-to-back draws in EARLY_Z_LATE_Z mode with D32_SFLOAT_S8_UINT
        * depth/stencil, which differ in whether stencil test is enabled, may
        * hang the GPU.

@@ -1654,8 +1654,6 @@ static const nir_op op_trans[TGSI_OPCODE_LAST] = {
    [TGSI_OPCODE_TXF] = 0,
    [TGSI_OPCODE_TXQ] = 0,
 
-   [TGSI_OPCODE_CONT] = 0,
-
    [TGSI_OPCODE_EMIT] = 0, /* XXX */
    [TGSI_OPCODE_ENDPRIM] = 0, /* XXX */
 
@@ -1916,10 +1914,6 @@ ttn_emit_instruction(struct ttn_compile *c)
 
    case TGSI_OPCODE_BRK:
       nir_jump(b, nir_jump_break);
-      break;
-
-   case TGSI_OPCODE_CONT:
-      nir_jump(b, nir_jump_continue);
       break;
 
    case TGSI_OPCODE_ENDLOOP:
@@ -2602,20 +2596,6 @@ tgsi_to_nir(const void *tgsi_tokens,
 
    if (cache)
       save_nir_to_disk_cache(cache, key, s);
-
-   return s;
-}
-
-struct nir_shader *
-tgsi_to_nir_noscreen(const void *tgsi_tokens,
-                     const nir_shader_compiler_options *options)
-{
-   struct ttn_compile *c;
-   struct nir_shader *s;
-
-   c = ttn_compile_init(tgsi_tokens, options, NULL);
-   s = c->build.shader;
-   ralloc_free(c);
 
    return s;
 }

@@ -383,7 +383,7 @@ if with_virtio_vk
 endif
 
 with_dri = false
-if with_gallium and (system_has_kms_drm or (with_gallium_zink and (freedreno_kmds.contains('kgsl') or host_machine.system() == 'darwin')))
+if with_gallium and (system_has_kms_drm or freedreno_kmds.contains('kgsl') or host_machine.system() == 'darwin')
   _glx = get_option('glx')
   _egl = get_option('egl')
   if _glx == 'dri' or _egl.enabled() or (_glx == 'disabled' and _egl.allowed())
@@ -503,7 +503,7 @@ if _platforms.contains('auto')
   elif host_machine.system() == 'windows'
     _platforms = ['windows']
   elif host_machine.system() == 'darwin'
-    _platforms = ['x11', 'macos']
+    _platforms = ['x11', 'macos', 'wayland']
   else
     error('Unknown OS @0@. Please pass -Dplatforms to set platforms. Patches gladly accepted to fix this.'.format(
           host_machine.system()))
@@ -737,11 +737,12 @@ endif
 
 dep_dxheaders = null_dep
 if with_gallium_d3d12 or with_microsoft_clc or with_microsoft_vk or (with_any_vk and host_machine.system() == 'windows')
-  dep_dxheaders = dependency('directx-headers', required : false)
+  dep_dxheaders = dependency('directx-headers', required : false, include_type : 'system')
   if not dep_dxheaders.found()
     dep_dxheaders = dependency('DirectX-Headers',
       version : '>= 1.620.2',
       fallback : ['DirectX-Headers', 'dep_dxheaders'],
+      include_type : 'system',
       required : with_gallium_d3d12 or with_microsoft_vk
     )
   endif
@@ -887,6 +888,7 @@ dep_va = dependency(
   _dep_va_name, version : '>= 1.8.0',
   required : _va,
   allow_fallback : allow_fallback_for_libva,
+  include_type : 'system',
   default_options : [ 'c_std=none' ]
 )
 if dep_va.found()
@@ -1480,7 +1482,6 @@ else
     '-Wno-unknown-pragmas',
     '-fzero-init-padding-bits=unions',
     # Clang
-    '-Wno-microsoft-enum-value',
     '-Wno-unused-function',
     '-fansi-escape-codes',
   ]
@@ -1503,7 +1504,6 @@ else
     '-Wno-unknown-pragmas',
     '-fzero-init-padding-bits=unions',
     # Clang
-    '-Wno-microsoft-enum-value',
     '-fansi-escape-codes',
   ]
 
@@ -2430,7 +2430,7 @@ if with_platform_x11
   endif
   if with_glx == 'dri'
     dep_glproto = dependency('glproto', version : dep_glproto_version)
-    if with_dri_platform == 'drm' or with_dri_platform == 'pseudo-drm'
+    if with_dri_platform in ['drm', 'pseudo-drm', 'apple']
       if with_glx_direct
         dep_xxf86vm = dependency('xxf86vm')
       endif
@@ -2684,6 +2684,9 @@ if with_glx == 'dri'
     if with_glx_direct
       gl_priv_reqs += 'xxf86vm'
     endif
+  endif
+  if with_dri_platform == 'apple' and with_glx_direct
+    gl_priv_reqs += 'xxf86vm'
   endif
 endif
 if dep_libdrm.found()

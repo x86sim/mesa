@@ -1252,6 +1252,17 @@ nir_def_only_used_by_if(const nir_def *def)
    return true;
 }
 
+static inline bool
+nir_def_only_used_by_instr(const nir_def *def, const nir_instr *instr)
+{
+   nir_foreach_use_including_if(src, def) {
+      if (nir_src_is_if(src) || nir_src_use_instr(src) != instr)
+         return false;
+   }
+
+   return true;
+}
+
 static inline nir_src
 nir_src_for_ssa(nir_def *def)
 {
@@ -2647,6 +2658,9 @@ typedef enum nir_tex_src_type {
    nir_num_tex_src_types
 } nir_tex_src_type;
 
+const char *nir_tex_src_type_name(nir_tex_src_type t);
+nir_tex_src_type nir_tex_src_type_from_name(const char *name);
+
 /** A texture instruction source */
 typedef struct nir_tex_src {
    /** Base source */
@@ -2746,7 +2760,12 @@ typedef enum nir_texop {
    nir_texop_sparse_residency_intel,
    /** Returns red data and a sparse residency code for texel fetches */
    nir_texop_sparse_residency_txf_intel,
+
+   nir_texop_count
 } nir_texop;
+
+const char *nir_texop_name(nir_texop op);
+nir_texop nir_texop_from_name(const char *name);
 
 /** Represents a texture instruction */
 typedef struct nir_tex_instr {
@@ -5399,6 +5418,8 @@ void nir_shader_replace(nir_shader *dest, nir_shader *src);
 
 void nir_shader_serialize_deserialize(nir_shader *s);
 
+bool nir_validate_function(nir_function *func, const char *when);
+
 #ifndef NDEBUG
 void nir_validate_shader(nir_shader *shader, const char *when);
 void nir_validate_ssa_dominance(nir_shader *shader, const char *when);
@@ -6450,6 +6471,7 @@ typedef struct nir_lower_compute_system_values_options {
    bool lower_local_invocation_index : 1;
    bool lower_cs_local_id_to_index : 1;
    bool lower_workgroup_id_to_index : 1;
+   bool lower_global_invocation_id : 1;
    bool global_id_is_32bit : 1;
    /* At shader execution time, check if WorkGroupId should be 1D
     * and compute it quickly. Fall back to slow computation if not.

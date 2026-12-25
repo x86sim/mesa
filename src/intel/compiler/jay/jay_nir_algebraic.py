@@ -14,6 +14,10 @@ opt_bool = [
    # inot is free on xor sources but not dests.
    (('inot', ('ixor(is_used_once)', ('inot', a), b)), ('ixor', a, b)),
    (('inot', ('ixor(is_used_once)', a, b)), ('ixor', ('inot', a), b)),
+
+   # This comes up in the BVH encoding kernel
+   (('b2i32', ('ieq(is_used_once)', ('iand(is_used_once)', 'a@32', 3), 2)),
+    ('iand', ('iand', ('ushr', a, 1), ('inot', a)), 1)),
 ]
 
 for sz in (16, 32, 64):
@@ -66,6 +70,10 @@ lower_algebraic = [
       ('bfi', 0x00ff0000,  ('u2u32', c),
        ('bfi', 0x0000ff00, ('u2u32', b),
                            ('u2u32', a))))),
+
+    # hadd(x, y) = avg(x, y) - ((x ^ y) & 1)
+    (('uhadd', a, b), ('iadd', ('urhadd', a, b), ('ineg', ('iand', ('ixor', a, b), 1)))),
+    (('ihadd', a, b), ('iadd', ('irhadd', a, b), ('ineg', ('iand', ('ixor', a, b), 1)))),
 ]
 
 # HW masks non-64-bit shift counts with 31.  NIR assumes mask is bit_size-1.

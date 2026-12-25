@@ -1392,7 +1392,8 @@ bi_emit_st_tile(bi_builder *b, nir_intrinsic_instr *instr)
 static bi_index
 bi_clper(bi_builder *b, bi_index s0, bi_index s1, enum bi_lane_op lop)
 {
-   if (b->shader->quirks & BIFROST_LIMITED_CLPER) {
+   if ((b->shader->quirks & BIFROST_DERIV_MASK) ==
+       BIFROST_DERIV_CLPER_LIMITED) {
       if (lop == BI_LANE_OP_XOR) {
          bi_index lane_id = bi_fau(BIR_FAU_LANE_ID, false);
          s1 = bi_lshift_xor_i32(b, lane_id, s1, bi_imm_u8(0));
@@ -1408,28 +1409,67 @@ bi_clper(bi_builder *b, bi_index s0, bi_index s1, enum bi_lane_op lop)
 }
 
 static void
-bi_emit_derivative(bi_builder *b, bi_index dst, nir_intrinsic_instr *instr,
-                   unsigned axis, bool coarse)
+bi_emit_delta(bi_builder *b, bi_index dst, bi_index s0, unsigned sz,
+              unsigned axis, bool coarse)
 {
-   assert(axis == 1 || axis == 2);
+   if (coarse) {
+      bi_index delta = bi_temp(b->shader);
 
-   bi_index left, right;
+      if (axis == 1 && sz == 16) {
+         bi_delta_x_v2f16_to(b, delta, s0);
+         bi_davg_x_v2f16_to(b, dst, delta);
+      } else if (axis == 1) {
+         bi_delta_x_f32_to(b, delta, s0);
+         bi_davg_x_f32_to(b, dst, delta);
+      } else if (sz == 16) {
+         bi_delta_y_v2f16_to(b, delta, s0);
+         bi_davg_y_v2f16_to(b, dst, delta);
+      } else {
+         bi_delta_y_f32_to(b, delta, s0);
+         bi_davg_y_f32_to(b, dst, delta);
+      }
+   } else {
+      if (axis == 1 && sz == 16) {
+         bi_delta_x_v2f16_to(b, dst, s0);
+      } else if (axis == 1) {
+         bi_delta_x_f32_to(b, dst, s0);
+      } else if (sz == 16) {
+         bi_delta_y_v2f16_to(b, dst, s0);
+      } else {
+         bi_delta_y_f32_to(b, dst, s0);
+      }
+   }
+}
+
+static void
+bi_emit_derivative(bi_builder *b, bi_index dst, nir_intrinsic_instr *instr)
+{
+   unsigned sz = instr->def.bit_size;
    bi_index s0 = bi_src_index(&instr->src[0]);
 
-   unsigned sz = instr->def.bit_size;
+   unsigned deriv = b->shader->quirks & BIFROST_DERIV_MASK;
+   assert(deriv != BIFROST_DERIV_NONE &&
+          "Derivatives are unsupported on v6 without a known model "
+          "(precompiled shaders may run on G71, which lacks CLPER)");
 
-   /* If all uses are fabs, the sign of the derivative doesn't matter. This is
-    * inherently based on fine derivatives so we can't do it for coarse.
-    */
-   if (coarse) {
-      left = bi_clper(b, s0, bi_imm_u8(0), BI_LANE_OP_NONE);
-      right = bi_clper(b, s0, bi_imm_u8(axis), BI_LANE_OP_NONE);
-   } else {
-      left = s0;
-      right = bi_clper(b, s0, bi_imm_u8(axis), BI_LANE_OP_XOR);
+   bool ddy = instr->intrinsic == nir_intrinsic_ddy ||
+              instr->intrinsic == nir_intrinsic_ddy_fine ||
+              instr->intrinsic == nir_intrinsic_ddy_coarse;
+   bool coarse = instr->intrinsic == nir_intrinsic_ddx_coarse ||
+                 instr->intrinsic == nir_intrinsic_ddy_coarse;
+
+   if (deriv == BIFROST_DERIV_DELTA) {
+      bi_emit_delta(b, dst, s0, sz, ddy ? 2 : 1, coarse);
+      return;
    }
 
-   if (!coarse && !nir_def_all_uses_ignore_sign_bit(&instr->def)) {
+   /* On all GPUs except G71, coarse derivatives are lowered in NIR */
+   assert(!coarse);
+
+   bi_index left = s0;
+   bi_index right = bi_clper(b, s0, bi_imm_u8(ddy ? 2 : 1), BI_LANE_OP_XOR);
+
+   if (!nir_def_all_uses_ignore_sign_bit(&instr->def)) {
       /* If the user cares about the sign, we need to take into account the fact
        * left/right (or top/bottom) might be inverted. Instead of using a couple
        * CSEL, we just invert the sign bit with
@@ -1438,12 +1478,12 @@ bi_emit_derivative(bi_builder *b, bi_index dst, nir_intrinsic_instr *instr,
        */
       bi_index res = bi_fadd(b, sz, right, bi_neg(left));
       bi_index lane = bi_fau(BIR_FAU_LANE_ID, false);
-      bi_index lane_shift = bi_imm_u8(sz - ffs(axis));
+      bi_index lane_shift = bi_imm_u8(sz - ffs(ddy ? 2 : 1));
 
       /* Clear the low bit before the shift if this is the Y-axis we want.
        * We skip it on the X-axis, because the lshift-by-31 will get us a
        * clean mask. */
-      if (axis == 2)
+      if (ddy)
          lane = bi_lshift_and_i32(b, lane, bi_imm_u32(2), bi_imm_u8(0));
 
       if (sz == 16)
@@ -2087,7 +2127,8 @@ bi_emit_intrinsic(bi_builder *b, nir_intrinsic_instr *instr)
          bi_subgroup_from_cluster_size(b->shader->arch, cluster_size);
       bi_index val = bi_src_index(&instr->src[0]);
 
-      if (b->shader->quirks & BIFROST_LIMITED_CLPER) {
+      if ((b->shader->quirks & BIFROST_DERIV_MASK) !=
+          BIFROST_DERIV_CLPER_FULL) {
          assert(subgroup == BI_SUBGROUP_SUBGROUP4);
          assert(lane_op == BI_LANE_OP_NONE);
          bi_clper_old_i32_to(b, dst, val,
@@ -2161,17 +2202,11 @@ bi_emit_intrinsic(bi_builder *b, nir_intrinsic_instr *instr)
 
    case nir_intrinsic_ddx:
    case nir_intrinsic_ddx_fine:
-      bi_emit_derivative(b, dst, instr, 1, false);
-      break;
    case nir_intrinsic_ddx_coarse:
-      bi_emit_derivative(b, dst, instr, 1, true);
-      break;
    case nir_intrinsic_ddy:
    case nir_intrinsic_ddy_fine:
-      bi_emit_derivative(b, dst, instr, 2, false);
-      break;
    case nir_intrinsic_ddy_coarse:
-      bi_emit_derivative(b, dst, instr, 2, true);
+      bi_emit_derivative(b, dst, instr);
       break;
 
    case nir_intrinsic_load_view_index:

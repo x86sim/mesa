@@ -182,10 +182,8 @@ etna_init_single_shader_caps(struct etna_screen *screen, mesa_shader_stage shade
    caps->max_outputs = screen->specs.max_vs_outputs;
    caps->max_temps = 64; /* Max native temporaries. */
    caps->max_const_buffers = ubo_enable ? ETNA_MAX_CONST_BUF : 1;
-   caps->cont_supported = true;
    caps->indirect_temp_addr = true;
    caps->indirect_const_addr = true;
-   caps->tgsi_sqrt_supported = VIV_FEATURE(screen, ETNA_FEATURE_HAS_SQRT_TRIG);
    caps->integers = screen->info->halti >= 2;
 
    caps->max_texture_samplers =
@@ -337,8 +335,8 @@ etna_init_screen_caps(struct etna_screen *screen)
       /* If the GPU supports float formats we need to reserve half of
        * the available render targets for emulation proposes.
        */
-      screen->specs.num_rts / 2 :
-      screen->specs.num_rts;
+      screen->info->gpu.num_rts / 2 :
+      screen->info->gpu.num_rts;
    caps->indep_blend_enable =
    caps->indep_blend_func = screen->info->halti >= 5;
 
@@ -751,17 +749,6 @@ etna_screen_get_dmabuf_modifier_planes(struct pipe_screen *pscreen,
 }
 
 static void
-etna_determine_num_rts(struct etna_screen *screen)
-{
-   if (screen->info->halti >= 2)
-      screen->specs.num_rts = 8;
-   else if (screen->info->halti >= 0)
-      screen->specs.num_rts = 4;
-   else
-      screen->specs.num_rts = 1;
-}
-
-static void
 etna_determine_uniform_limits(struct etna_screen *screen)
 {
    /* values for the non unified case are taken from
@@ -908,7 +895,6 @@ etna_get_specs(struct etna_screen *screen)
       screen->specs.vertex_max_elements = 10;
    }
 
-   etna_determine_num_rts(screen);
    etna_determine_uniform_limits(screen);
    etna_determine_sampler_limits(screen);
 

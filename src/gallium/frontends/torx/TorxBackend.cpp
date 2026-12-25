@@ -110,7 +110,7 @@ class TorxBackend final
          fprintf(stderr, "TorxBackend: Mismatched device id, expected %s got %s\n",
                  torx_backend->ml_dev->id, torx_device_id);
          free(torx_device_id);
-         return Error::InvalidProgram;
+         return Error::DelegateInvalidCompatibility;
       }
       free(torx_device_id);
 
@@ -123,6 +123,16 @@ class TorxBackend final
       const size_t blob_size = processed->size();
       const struct torx_blob_header *hdr =
          reinterpret_cast<const struct torx_blob_header *>(blob);
+
+      if (blob_size >= sizeof(hdr->identifier) &&
+          memcmp(hdr->identifier, TORX_BLOB_IDENTIFIER,
+                 sizeof(hdr->identifier)) != 0) {
+         fprintf(stderr, "TorxBackend: delegate payload is not in format "
+                 TORX_BLOB_IDENTIFIER "; compile the program again with "
+                 "this version of Mesa\n");
+         processed->Free();
+         return Error::DelegateInvalidCompatibility;
+      }
 
       if (blob_size < sizeof(*hdr) ||
           hdr->subgraph_size > blob_size - sizeof(*hdr) ||

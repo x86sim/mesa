@@ -791,10 +791,19 @@ pick_regs_from_block(jay_ra_state *ra,
             continue;
          }
 
-         for (unsigned i = 0; i < (I->predication - 1); ++i) {
-            cost += (I->src[I->num_srcs - i].reg != r);
+         for (unsigned i = 0; i < I->predication; ++i) {
+            jay_def src = I->src[(I->num_srcs - 1) - i];
+            cost += (src.file == file && src.reg != r);
          }
       }
+
+      /* Shuffle up/down can't fall off the register file (since that would
+       * hang the GPU given the element offsetting we do).
+       */
+      if ((I->op == JAY_OPCODE_SHUFFLE_UP ||
+           I->op == JAY_OPCODE_SHUFFLE_DOWN) &&
+          i + size >= block.len_gpr)
+         continue;
 
       /* Any move we can coalesce, we should */
       if (I->op == JAY_OPCODE_MOV)
@@ -880,7 +889,9 @@ pick_regs(jay_ra_state *ra,
    bool eot = jay_is_early_eot_send(ra->b.shader, I) && file != FLAG;
    bool allow_split = !jay_is_send_like(I) &&
                       I->op != JAY_OPCODE_DPAS &&
-                      I->op != JAY_OPCODE_SLICE_REPACK;
+                      I->op != JAY_OPCODE_SLICE_REPACK &&
+                      !(I->op == JAY_OPCODE_SHUFFLE && is_src &&
+                        jay_defs_equivalent(var, I->src[0]));
    unsigned split = I->simd_split;
    struct affinity affinity =
       ra->phi_web[phi_web_find(ra->phi_web, jay_channel(var, 0))].affinity;
@@ -1591,6 +1602,17 @@ jay_register_allocate_function(jay_function *f)
          }
       }
 
+      if (I->op == JAY_OPCODE_SEND) {
+         if (I->src[0].file == J_ADDRESS) {
+            /* DESC is already at a0.0, so just check it is right. */
+            assert(I->src[0].reg == JAY_ADDR_SEND_DESC);
+         }
+         if (I->src[1].file == J_ADDRESS) {
+            def[jay_base_index(I->src[1])]->dst.reg = JAY_ADDR_SEND_EX_DESC;
+            I->src[1].reg = JAY_ADDR_SEND_EX_DESC;
+         }
+      }
+
       bool is_sendg = I->op == JAY_OPCODE_SEND && !jay_is_null(I->src[2]);
 
       for (unsigned s_start = 0, s_end = 1; s_start < I->num_srcs;
@@ -1730,6 +1752,8 @@ jay_register_allocate(jay_shader *s)
 
       s->num_regs[file] *= factor;
    }
+
+   s->num_regs[J_ADDRESS] *= 2;
 
    /* Lower to 16-bit just before RA. This could be improved in the future. */
    jay_lower_to_16b(s);

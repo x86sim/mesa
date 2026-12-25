@@ -2547,6 +2547,13 @@ intrinsic("load_fb_layers_v3d", dest_comp=1, flags=[CAN_ELIMINATE, CAN_REORDER])
 # V3D-specific intrinsic to load W coordinate from the fragment shader payload
 intrinsic("load_fep_w_v3d", dest_comp=1, flags=[CAN_ELIMINATE, CAN_REORDER])
 
+# V3D-specific intrinsic to load the address of a UBO, which the driver
+# provides in a uniform. The buffer index is the one that load_ubo takes and
+# it must be constant by the time the backend compiles the shader.
+# src[] = { buffer_index }
+intrinsic("load_ubo_address_v3d", src_comp=[1], dest_comp=1, bit_sizes=[32],
+          flags=[CAN_ELIMINATE, CAN_REORDER])
+
 # Active invocation index within the subgroup.
 # Equivalent to popcount(ballot(true) & ((1 << subgroup_invocation) - 1))
 intrinsic("load_active_subgroup_invocation_agx", dest_comp=1, flags=[CAN_ELIMINATE])
@@ -2900,6 +2907,28 @@ intrinsic("select_active_intel", src_comp=[1], dest_comp=1, bit_sizes=src0,
 # sources for SIMD32) and copies the active channels into a divergent NIR
 # definition. Inactive channels are undefined in the divergent result.
 intrinsic("gather_lanes_intel", src_comp=[0, 0], dest_comp=1, bit_sizes=src0,
+          flags=[CAN_ELIMINATE, CAN_REORDER])
+
+# Given a convergent NIR vector or a handle representing one, return a
+# convergent NIR vector of half the time extracting lanes
+# (base, 2 + base, 4 + base, ...). This corresponds to a move with stride <2>.
+# It could be implemented for other bitsizes in the future.
+intrinsic("deinterleave_intel", src_comp=[-1], dest_comp=0, bit_sizes=[32],
+          flags=[CAN_ELIMINATE, CAN_REORDER], indices=[BASE])
+
+# Given 2 convergent NIR vectors of equal length N, return a convergent vector
+# of length 2N, or a handle if 2N = 32, where even lanes are from the first
+# source and odd lanes are from the second source. This corresponds to two moves
+# with <2> strides on the destination. It is effectively the inverse of
+# deinterleave_intel. It could be implemented for other bitsizes in the future.
+intrinsic("interleave_intel", src_comp=[-1, -1], dest_comp=0,
+          bit_sizes=[32], flags=[CAN_ELIMINATE, CAN_REORDER])
+
+# Given a convergent NIR vector of length N and a subgroup size of S, replicate
+# each element (S / N) times in a row to fill a GPR. This acts like
+# gather_lanes_intel combined with a swizzle like "xxxxyyyyzzzzwwww". This
+# corresponds logically to a move with <1; S/N, 0> region.
+intrinsic("replicate_intel", src_comp=[0], dest_comp=1, bit_sizes=src0,
           flags=[CAN_ELIMINATE, CAN_REORDER])
 
 # Surface index that can be used for bindless or BTI heaps
@@ -3380,6 +3409,8 @@ system_value("face_ccw_pco", 1, bit_sizes=[32])
 system_value("front_face_op_pco", 1, bit_sizes=[32])
 
 system_value("fs_meta_pco", 1, bit_sizes=[32])
+
+system_value("depth_clamp_range_pco", 2, bit_sizes=[32])
 
 intrinsic("flush_tile_buffer_pco", src_comp=[1, 1], indices=[BASE, RANGE])
 
