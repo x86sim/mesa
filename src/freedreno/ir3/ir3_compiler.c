@@ -410,6 +410,16 @@ ir3_compiler_create(struct fd_device *dev, const struct fd_dev_id *dev_id,
    /* MGEN.B doesn't seem to produce useful results on FD307 */
    compiler->nir_options.has_bfm = compiler->gen >= 4;
 
+   /* cbits.b, bfrev.b and clz.s do not write their result on a306, and
+    * clz.b returns 32 (not -1) for an input of 0, which is uclz.
+    */
+   if (compiler->gen == 3) {
+      compiler->nir_options.lower_bit_count = true;
+      compiler->nir_options.lower_bitfield_reverse = true;
+      compiler->nir_options.has_find_msb_rev = false;
+      compiler->nir_options.has_uclz = true;
+   }
+
    if (compiler->gen >= 6) {
       compiler->nir_options.force_indirect_unrolling = nir_var_all,
       compiler->nir_options.lower_device_index_to_zero = true;
@@ -434,6 +444,9 @@ ir3_compiler_create(struct fd_device *dev, const struct fd_dev_id *dev_id,
       /* a2xx compiler doesn't handle indirect: */
       compiler->nir_options.force_indirect_unrolling = nir_var_all;
    }
+
+   if (dev_info->props.has_mad32_bf16)
+      compiler->nir_options.has_bffmad_mixed_ir3 = true;
 
    if (compiler->gen >= 5) {
       /* keep in sync with vk_properties */

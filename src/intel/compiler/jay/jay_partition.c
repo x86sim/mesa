@@ -59,6 +59,15 @@ analyze_per_inst(jay_shader *shader, unsigned base_split)
          if (!jay_is_null(x)) {
             unsigned size = util_next_power_of_two(jay_num_regs(x));
 
+            /* These sometimes need more space due to the extra constraint that
+             * they're not on block boundaries (to avoid falling off the
+             * register file).
+             */
+            if (I->op == JAY_OPCODE_SHUFFLE_UP ||
+                I->op == JAY_OPCODE_SHUFFLE_DOWN) {
+               size *= 2;
+            }
+
             if (x.file == UGPR && i < 0) {
                /* Ensure we have enough GRFs for SENDs with uniform dest &
                 * uniform source.
@@ -391,7 +400,8 @@ jay_partition_grf(jay_shader *shader)
     */
    jay_foreach_preload(jay_shader_get_entrypoint(shader), I) {
       unsigned end = jay_preload_reg(I) + jay_num_values(I->dst);
-      unsigned extra = I->dst.file == UGPR ? shader->dispatch_width : 0;
+      unsigned extra = I->dst.file == UGPR ?
+         shader->dispatch_width + eot_u * ugpr_per_grf : 0;
       assert(I->dst.file < JAY_NUM_GRF_FILES);
       demand[I->dst.file] = MAX2(demand[I->dst.file], end + extra);
    }

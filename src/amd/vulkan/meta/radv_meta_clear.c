@@ -532,6 +532,7 @@ emit_attachment_compute_clear(struct radv_cmd_buffer *cmd_buffer, const struct r
       .dst_image = image,
       .dst_layout = att->layout,
       .dst_stencil_layout = att->stencil_layout,
+      .is_attachment_clear = true,
       .num_regions = num_regions,
       .regions = regions,
       .clear_value = clearValue,
@@ -564,6 +565,13 @@ emit_attachment_compute_clear(struct radv_cmd_buffer *cmd_buffer, const struct r
 
    return true;
 }
+
+enum radv_fast_clear_support {
+   FAST_CLEAR_VALID,
+   FAST_CLEAR_INVALID_OTHER,
+   FAST_CLEAR_INVALID_SPLIT_LEVEL_RANGE,
+   FAST_CLEAR_INVALID_SPLIT_ZS_ASPECTS,
+};
 
 static enum radv_fast_clear_support
 radv_can_fast_clear_depth(struct radv_cmd_buffer *cmd_buffer, const struct radv_image_view *iview,
@@ -1041,13 +1049,6 @@ radv_is_fast_clear_stencil_allowed(VkClearDepthStencilValue value)
    return value.stencil == 0;
 }
 
-enum radv_fast_clear_support {
-   FAST_CLEAR_VALID,
-   FAST_CLEAR_INVALID_OTHER,
-   FAST_CLEAR_INVALID_SPLIT_LEVEL_RANGE,
-   FAST_CLEAR_INVALID_SPLIT_ZS_ASPECTS,
-};
-
 /* If FAST_CLEAR_INVALID_SPLIT_LEVEL_RANGE is returned, only "max_levels" number of levels can be fast-cleared.
  * If FAST_CLEAR_INVALID_SPLIT_ZS_ASPECTS is returned, only "valid_aspect" can be fast-cleared.
  */
@@ -1191,17 +1192,15 @@ uint32_t
 radv_clear_fmask(struct radv_cmd_buffer *cmd_buffer, struct radv_image *image, const VkImageSubresourceRange *range,
                  uint32_t value)
 {
-   uint64_t fmask_offset = image->planes[0].surface.fmask_offset;
-   unsigned slice_size = image->planes[0].surface.fmask_slice_size;
-   uint64_t size;
+   const uint32_t layer_count = vk_image_subresource_layer_count(&image->vk, range);
+   uint64_t fmask_offset, fmask_size;
 
    /* MSAA images do not support mipmap levels. */
    assert(range->baseMipLevel == 0 && vk_image_subresource_level_count(&image->vk, range) == 1);
 
-   fmask_offset += slice_size * range->baseArrayLayer;
-   size = slice_size * vk_image_subresource_layer_count(&image->vk, range);
+   radv_image_get_fmask_clear_range(image, range->baseArrayLayer, layer_count, &fmask_offset, &fmask_size);
 
-   return radv_fill_image(cmd_buffer, image, fmask_offset, size, value);
+   return radv_fill_image(cmd_buffer, image, fmask_offset, fmask_size, value);
 }
 
 uint32_t
@@ -1209,43 +1208,21 @@ radv_clear_dcc(struct radv_cmd_buffer *cmd_buffer, struct radv_image *image, con
                uint32_t value)
 {
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
-   const struct radv_physical_device *pdev = radv_device_physical(device);
    uint32_t level_count = vk_image_subresource_level_count(&image->vk, range);
    uint32_t layer_count = vk_image_subresource_layer_count(&image->vk, range);
    uint32_t flush_bits = 0;
 
    for (uint32_t l = 0; l < level_count; l++) {
-      uint64_t dcc_offset = image->planes[0].surface.meta_offset;
-      uint32_t level = range->baseMipLevel + l;
-      uint64_t size;
+      uint64_t dcc_offset, dcc_size;
 
-      if (pdev->info.gfx_level >= GFX10) {
-         /* DCC for mipmaps+layers is currently disabled. */
-         dcc_offset += image->planes[0].surface.meta_slice_size * range->baseArrayLayer +
-                       image->planes[0].surface.u.gfx9.meta_levels[level].offset;
-         size = image->planes[0].surface.u.gfx9.meta_levels[level].size * layer_count;
-      } else if (pdev->info.gfx_level == GFX9) {
-         /* Mipmap levels and layers aren't implemented. */
-         assert(level == 0);
-         size = image->planes[0].surface.meta_size;
-      } else {
-         const struct legacy_surf_dcc_level *dcc_level = &image->planes[0].surface.u.legacy.color.dcc_level[level];
-
-         /* If dcc_fast_clear_size is 0 (which might happens for
-          * mipmaps) the fill buffer operation below is a no-op.
-          * This can only happen during initialization as the
-          * fast clear path fallbacks to slow clears if one
-          * level can't be fast cleared.
-          */
-         dcc_offset += dcc_level->dcc_offset + dcc_level->dcc_slice_fast_clear_size * range->baseArrayLayer;
-         size = dcc_level->dcc_slice_fast_clear_size * vk_image_subresource_layer_count(&image->vk, range);
-      }
+      radv_image_get_dcc_clear_range(device, image, range->baseMipLevel + l, range->baseArrayLayer, layer_count,
+                                     &dcc_offset, &dcc_size);
 
       /* Do not clear this level if it can't be compressed. */
-      if (!size)
+      if (!dcc_size)
          continue;
 
-      flush_bits |= radv_fill_image(cmd_buffer, image, dcc_offset, size, value);
+      flush_bits |= radv_fill_image(cmd_buffer, image, dcc_offset, dcc_size, value);
    }
 
    return flush_bits;
@@ -1436,16 +1413,38 @@ radv_clear_dcc_comp_to_single(struct radv_cmd_buffer *cmd_buffer, struct radv_im
                                                      VK_ACCESS_2_SHADER_WRITE_BIT, 0, image, NULL);
 }
 
+static bool
+radv_htile_clear_zrange_precision_wa(const struct radv_device *device, const struct radv_image *image,
+                                     const VkImageSubresourceRange *range, enum radv_meta_htile_preserve_flags flags)
+{
+   return range->aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT && !(flags & RADV_HTILE_PRESERVE_HIZ_RANGE) &&
+          flags & RADV_HTILE_DYNAMIC_ZRANGE_PRECISION && radv_image_has_tc_compat_zrange_metadata(device, image) &&
+          radv_tc_compat_htile_enabled(image, range->baseMipLevel);
+}
+
+/**
+ * Return whether clearing HTILE requires a read-modify-write, ie. it can't be done with a plain fill.
+ */
+bool
+radv_htile_clear_needs_rmw(struct radv_cmd_buffer *cmd_buffer, const struct radv_image *image,
+                           const VkImageSubresourceRange *range, enum radv_meta_htile_preserve_flags flags)
+{
+   const struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
+
+   if (radv_htile_clear_zrange_precision_wa(device, image, range, flags))
+      return true;
+
+   return radv_get_htile_mask(cmd_buffer, image, range->aspectMask, flags & ~RADV_HTILE_DYNAMIC_ZRANGE_PRECISION) !=
+          UINT32_MAX;
+}
+
 uint32_t
 radv_clear_htile_rmw(struct radv_cmd_buffer *cmd_buffer, const struct radv_image *image,
                      const VkImageSubresourceRange *range, uint32_t value, enum radv_meta_htile_preserve_flags flags)
 {
    struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
    const struct radv_physical_device *pdev = radv_device_physical(device);
-   const bool zrange_precision_wa =
-      range->aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT && !(flags & RADV_HTILE_PRESERVE_HIZ_RANGE) &&
-      flags & RADV_HTILE_DYNAMIC_ZRANGE_PRECISION && radv_image_has_tc_compat_zrange_metadata(device, image) &&
-      radv_tc_compat_htile_enabled(image, range->baseMipLevel);
+   const bool zrange_precision_wa = radv_htile_clear_zrange_precision_wa(device, image, range, flags);
    const bool preserve_cleared_tiles_zrange =
       flags & RADV_HTILE_PRESERVE_HIZ_OF_CLEARED_TILES && !(flags & RADV_HTILE_PRESERVE_HIZ_RANGE);
    const uint32_t layer_count = vk_image_subresource_layer_count(&image->vk, range);
@@ -1463,9 +1462,6 @@ radv_clear_htile_rmw(struct radv_cmd_buffer *cmd_buffer, const struct radv_image
    if (!htile_mask)
       return 0;
 
-   const bool use_gang = cmd_buffer->qf == RADV_QUEUE_TRANSFER &&
-                         (htile_mask != UINT32_MAX || zrange_precision_wa || preserve_cleared_tiles_zrange);
-
    /* Invalidate the VMEM cache for read-modify-write HTILE clears because HTILE could be cached in VMEM
     * from previous such clears, causing VMEM loads to return stale values. This happens when HTILE bits
     * of depth and stencil are cleared separately - when clearing stencil bits, stale depth bits predating
@@ -1475,9 +1471,6 @@ radv_clear_htile_rmw(struct radv_cmd_buffer *cmd_buffer, const struct radv_image
       cmd_buffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
       htile_mask != UINT32_MAX || preserve_cleared_tiles_zrange ? VK_ACCESS_2_SHADER_STORAGE_READ_BIT : 0, 0, image,
       range);
-
-   if (use_gang && !radv_meta_gang_compute_begin(cmd_buffer))
-      return 0;
 
    /* If we have 2 clear values and multiple levels, then we need to iterate levels because the clear
     * value selection is per level.
@@ -1490,11 +1483,11 @@ radv_clear_htile_rmw(struct radv_cmd_buffer *cmd_buffer, const struct radv_image
        */
       for (uint32_t layer = 0; layer < layer_count; layer++) {
          for (uint32_t l = 0; l < level_count; l++) {
-            uint32_t level = range->baseMipLevel + l;
-            uint64_t htile_offset = image->planes[0].surface.meta_offset +
-                                    image->planes[0].surface.meta_slice_size * (range->baseArrayLayer + layer) +
-                                    image->planes[0].surface.u.gfx9.meta_levels[level].offset;
-            uint32_t size = image->planes[0].surface.u.gfx9.meta_levels[level].size;
+            const uint32_t level = range->baseMipLevel + l;
+            uint64_t htile_offset, size;
+
+            radv_image_get_htile_clear_range(device, image, false, level, range->baseArrayLayer + layer, 1,
+                                             &htile_offset, &size);
 
             /* Do not clear this level if HTILE is disabled for it. */
             if (!size)
@@ -1506,17 +1499,15 @@ radv_clear_htile_rmw(struct radv_cmd_buffer *cmd_buffer, const struct radv_image
          }
       }
    } else {
-      uint64_t size = image->planes[0].surface.meta_slice_size * layer_count;
-      uint64_t htile_offset =
-         image->planes[0].surface.meta_offset + image->planes[0].surface.meta_slice_size * range->baseArrayLayer;
+      uint64_t htile_offset, size;
+
+      radv_image_get_htile_clear_range(device, image, true, 0, range->baseArrayLayer, layer_count, &htile_offset,
+                                       &size);
 
       flush_bits =
          clear_htile(cmd_buffer, image, htile_offset, size, value, htile_mask,
                      zrange_precision_wa ? radv_get_tc_compat_zrange_va(image, 0) : 0, preserve_cleared_tiles_zrange);
    }
-
-   if (use_gang)
-      radv_meta_gang_compute_end(cmd_buffer);
 
    return flush_bits;
 }

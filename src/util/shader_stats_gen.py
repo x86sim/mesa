@@ -1,6 +1,7 @@
 # Copyright 2025 Valve Corporation
 # SPDX-License-Identifier: MIT
 
+import argparse
 from mako.template import Template
 import xml.etree.ElementTree as ET
 import sys
@@ -74,9 +75,18 @@ class Stat:
         self.format_strings = [f'%{format_specifier} {self.display.lower()}']
         self.format_args = [f'stats->{self.c_name}']
 
+        if self.hash:
+            self.rs_fmt_strings = [f'{{:x}} {self.display.lower()}']
+        else:
+            self.rs_fmt_strings = [f'{{}} {self.display.lower()}']
+        self.rs_fmt_args = [f'self.{self.c_name}']
+
         if self.count > 1:
             self.format_strings = [self.format_strings[0].replace('#', str(i)) for i in range(self.count)]
             self.format_args = [f'{self.format_args[0]}[{i}]' for i in range(self.count)]
+
+            self.rs_fmt_strings = [self.rs_fmt_strings[0].replace('#', str(i)) for i in range(self.count)]
+            self.rs_fmt_args = [f'{self.rs_fmt_args[0]}[{i}]' for i in range(self.count)]
 
 class ISA:
     def __init__(self, el):
@@ -92,6 +102,10 @@ class ISA:
         fmt = ', '.join([x for stat in external_stats for x in stat.format_strings])
         self.format_string = fmt.replace('%" PRIu32 " spills, %" PRIu32 " fills', '%" PRIu32 ":%" PRIu32 " spills:fills')
         self.format_args = ', '.join([x for stat in external_stats for x in stat.format_args])
+
+        fmt = ', '.join([x for stat in external_stats for x in stat.rs_fmt_strings])
+        self.rs_fmt_string = fmt.replace('{} spills, {} fills', '{}:{} spills:fills')
+        self.rs_fmt_args = ', '.join([x for stat in external_stats for x in stat.rs_fmt_args])
 
 class Family:
     def __init__(self, el):
@@ -237,37 +251,80 @@ ${family.c_name}_stats_serialize(uint8_t *dest, const ${family.c_struct_name} *s
 #endif
 """)
 
-schema_filename, xml_filename = sys.argv[1:]
+template_rs = Template("""\
+use crate::util_bindings::*;
 
-validation_missing = False
-try:
-    from lxml import etree
-    import rnc2rng
+% for isa in isas:
+impl std::fmt::Display for ${isa.c_name}_stats {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        writeln!(f, "${isa.rs_fmt_string}", ${isa.rs_fmt_args})
+    }
+}
+% endfor
 
-    rng = rnc2rng.dumps(rnc2rng.load(schema_filename))
-    schema = etree.RelaxNG(etree.fromstring(rng.encode()))
-    valid = schema.validate(etree.parse(xml_filename))
-    if not valid:
-        print(schema.error_log, file=sys.stderr)
-        sys.exit(1)
-except ImportError:
-    validation_missing = True
+% for family in families:
+impl std::fmt::Display for ${family.c_name}_stats {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.isa {
+% for isa in family.isas:
+            ${family.isa_tag(isa)} => unsafe {
+                self.__bindgen_anon_1.${isa.name.lower()}.fmt(f)
+            }
+% endfor
+            _ => panic!("Invalid ${family.name} ISA"),
+        }
+    }
+}
+% endfor
+""")
 
-try:
-    tree = ET.parse(xml_filename)
-    root = tree.getroot()
-    families, isas = parse_file(root)
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--xml', help="Shader stats XML", required=True)
+    parser.add_argument('--schema', help="Shader stats RNC schema")
+    parser.add_argument('--out-h', help='Output C header')
+    parser.add_argument('--out-rs', help='Output rust file')
+    args = parser.parse_args()
 
-    print(template.render(isas=isas, families=families))
-except Exception:
-    if validation_missing:
-        # Only warn if generation fails. Ideally we'd add build dependencies
-        # but that might not be desirable for exotic platforms... This seems
-        # reasonable as a compromise.
-        print("", file=sys.stderr)
-        print("****", file=sys.stderr)
-        print("lxml or rnc2rng missing, skipping validation", file=sys.stderr)
-        print("If this script fails, install for diagnostics", file=sys.stderr)
-        print("****", file=sys.stderr)
-        print("", file=sys.stderr)
-    raise
+    validation_missing = False
+    if args.schema:
+        try:
+            from lxml import etree
+            import rnc2rng
+
+            rng = rnc2rng.dumps(rnc2rng.load(args.schema))
+            schema = etree.RelaxNG(etree.fromstring(rng.encode()))
+            valid = schema.validate(etree.parse(args.xml))
+            if not valid:
+                print(schema.error_log, file=sys.stderr)
+                sys.exit(1)
+        except ImportError:
+            validation_missing = True
+
+    try:
+        tree = ET.parse(args.xml)
+        root = tree.getroot()
+        families, isas = parse_file(root)
+    except Exception:
+        if validation_missing:
+            # Only warn if generation fails. Ideally we'd add build dependencies
+            # but that might not be desirable for exotic platforms... This seems
+            # reasonable as a compromise.
+            print("", file=sys.stderr)
+            print("****", file=sys.stderr)
+            print("lxml or rnc2rng missing, skipping validation", file=sys.stderr)
+            print("If this script fails, install for diagnostics", file=sys.stderr)
+            print("****", file=sys.stderr)
+            print("", file=sys.stderr)
+        raise
+
+    if args.out_h:
+        with open(args.out_h, 'w', encoding='utf-8') as f:
+            f.write(template.render(isas=isas, families=families))
+
+    if args.out_rs:
+        with open(args.out_rs, 'w', encoding='utf-8') as f:
+            f.write(template_rs.render(isas=isas, families=families))
+
+if __name__ == '__main__':
+    main()

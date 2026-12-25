@@ -219,7 +219,7 @@ radv_amdgpu_cs_domain(const struct radeon_winsys *_ws)
     * If there is no PCIe info, assume there is enough bandwidth.
     */
    const uint32_t bandwidth_mbps_threshold = 8 * 0.985 * 1024;
-   bool enough_bandwidth = ws->info.pcie_bandwidth_mbps >= bandwidth_mbps_threshold;
+   bool enough_bandwidth = !ws->info.pcie_bandwidth_mbps || ws->info.pcie_bandwidth_mbps >= bandwidth_mbps_threshold;
 
    bool use_sam = enough_vram && enough_bandwidth && ws->info.has_dedicated_vram;
    return use_sam ? RADEON_DOMAIN_VRAM : RADEON_DOMAIN_GTT;
@@ -439,11 +439,12 @@ radv_amdgpu_cs_grow(struct ac_cmdbuf *_cs, size_t min_size)
       return;
    }
 
-   uint64_t ib_size = MAX2(min_size * 4 + 16, cs->base.max_dw * 4 * 2);
+   const uint64_t max_ib_bytes = ROUND_DOWN_TO(~C_3F3_IB_SIZE * 4, ib_alignment);
+   uint64_t ib_bytes = MAX2(min_size * 4 + 16, cs->base.max_dw * 4 * 2);
 
-   ib_size = align(MIN2(ib_size, ~C_3F3_IB_SIZE), ib_alignment);
+   ib_bytes = MIN2(align64(ib_bytes, ib_alignment), max_ib_bytes);
 
-   result = radv_amdgpu_cs_bo_create(cs, ib_size);
+   result = radv_amdgpu_cs_bo_create(cs, ib_bytes);
    if (result != VK_SUCCESS) {
       radv_amdgpu_cs_set_error(cs, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       return;
@@ -473,7 +474,7 @@ radv_amdgpu_cs_grow(struct ac_cmdbuf *_cs, size_t min_size)
    cs->base.buf = (uint32_t *)cs->ib_mapped;
    cs->base.cdw = 0;
    cs->base.reserved_dw = 0;
-   cs->base.max_dw = ib_size / 4 - 4;
+   cs->base.max_dw = ib_bytes / 4 - 4;
    cs->last_cp_dma_header = NULL;
 }
 
@@ -1613,39 +1614,24 @@ radv_amdgpu_ctx_create(struct radeon_winsys *_ws, enum radeon_ctx_priority prior
    struct radv_amdgpu_winsys *ws = radv_amdgpu_winsys(_ws);
    struct radv_amdgpu_ctx *ctx = CALLOC_STRUCT(radv_amdgpu_ctx);
    uint32_t amdgpu_priority = radeon_to_amdgpu_priority(priority);
-   VkResult result;
    int r;
 
    if (!ctx)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
 
    r = ac_drm_cs_ctx_create2(ws->dev, amdgpu_priority, &ctx->ctx_handle);
-   if (r && r == -EACCES) {
-      result = VK_ERROR_NOT_PERMITTED;
-      goto fail_create;
-   } else if (r) {
+   if (r) {
+      FREE(ctx);
+      if (r == -EACCES)
+         return VK_ERROR_NOT_PERMITTED;
+
       fprintf(stderr, "radv/amdgpu: radv_amdgpu_cs_ctx_create2 failed. (%i)\n", r);
-      result = VK_ERROR_OUT_OF_HOST_MEMORY;
-      goto fail_create;
+      return VK_ERROR_OUT_OF_HOST_MEMORY;
    }
+
    ctx->ws = ws;
-
-   assert(AMDGPU_HW_IP_NUM * MAX_RINGS_PER_TYPE * 4 * sizeof(uint64_t) <= 4096);
-   result = ws->base.buffer_create(&ws->base, 4096, 8, RADEON_DOMAIN_GTT,
-                                   RADEON_FLAG_CPU_ACCESS | RADEON_FLAG_NO_INTERPROCESS_SHARING, RADV_BO_PRIORITY_CS, 0,
-                                   &ctx->fence_bo);
-   if (result != VK_SUCCESS) {
-      goto fail_alloc;
-   }
-
    *rctx = (struct radeon_winsys_ctx *)ctx;
    return VK_SUCCESS;
-
-fail_alloc:
-   ac_drm_cs_ctx_free(ws->dev, ctx->ctx_handle);
-fail_create:
-   FREE(ctx);
-   return result;
 }
 
 static void
@@ -1660,7 +1646,6 @@ radv_amdgpu_ctx_destroy(struct radeon_winsys_ctx *rwctx)
       }
    }
 
-   ctx->ws->base.buffer_destroy(&ctx->ws->base, ctx->fence_bo);
    ac_drm_cs_ctx_free(ctx->ws->dev, ctx->ctx_handle);
    FREE(ctx);
 }
@@ -1801,50 +1786,35 @@ radv_amdgpu_cs_alloc_timeline_syncobj_chunk(struct radv_winsys_sem_counts *count
    return syncobj;
 }
 
-static bool
-radv_amdgpu_cs_has_user_fence(struct radv_amdgpu_cs_request *request)
-{
-   return request->ip_type != AMDGPU_HW_IP_UVD && request->ip_type != AMDGPU_HW_IP_VCE &&
-          request->ip_type != AMDGPU_HW_IP_UVD_ENC && request->ip_type != AMDGPU_HW_IP_VCN_DEC &&
-          request->ip_type != AMDGPU_HW_IP_VCN_ENC && request->ip_type != AMDGPU_HW_IP_VCN_JPEG;
-}
-
 static VkResult
 radv_amdgpu_cs_submit(struct radv_amdgpu_ctx *ctx, struct radv_amdgpu_cs_request *request,
                       struct radv_winsys_sem_info *sem_info)
 {
    int r;
-   int num_chunks;
-   int size;
+   int num_chunks = request->number_of_ibs;
    struct drm_amdgpu_cs_chunk *chunks;
    struct drm_amdgpu_cs_chunk_data *chunk_data;
    struct drm_amdgpu_bo_list_in bo_list_in;
    void *wait_syncobj = NULL, *signal_syncobj = NULL;
-   int i;
    VkResult result = VK_SUCCESS;
-   bool has_user_fence = radv_amdgpu_cs_has_user_fence(request);
    uint32_t queue_syncobj = radv_amdgpu_ctx_queue_syncobj(ctx, request->ip_type, request->ring);
    bool *queue_syncobj_wait = &ctx->queue_syncobj_wait[request->ip_type][request->ring];
 
    if (!queue_syncobj)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
 
-   size = request->number_of_ibs + 1 + (has_user_fence ? 1 : 0) + 1 /* bo list */ + 3;
-
-   chunks = malloc(sizeof(chunks[0]) * size);
+   /* One chunk per IB, plus waits, signals and the BO list. */
+   chunks = malloc(sizeof(chunks[0]) * (num_chunks + 3));
    if (!chunks)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
 
-   size = request->number_of_ibs + (has_user_fence ? 1 : 0);
-
-   chunk_data = malloc(sizeof(chunk_data[0]) * size);
+   chunk_data = malloc(sizeof(chunk_data[0]) * num_chunks);
    if (!chunk_data) {
       result = VK_ERROR_OUT_OF_HOST_MEMORY;
       goto error_out;
    }
 
-   num_chunks = request->number_of_ibs;
-   for (i = 0; i < request->number_of_ibs; i++) {
+   for (unsigned i = 0; i < request->number_of_ibs; i++) {
       struct radv_amdgpu_cs_ib_info *ib;
       chunks[i].chunk_id = AMDGPU_CHUNK_ID_IB;
       chunks[i].length_dw = sizeof(struct drm_amdgpu_cs_chunk_ib) / 4;
@@ -1864,22 +1834,6 @@ radv_amdgpu_cs_submit(struct radv_amdgpu_ctx *ctx, struct radv_amdgpu_cs_request
    }
 
    assert(chunk_data[request->number_of_ibs - 1].ib_data.ip_type == request->ip_type);
-
-   if (has_user_fence) {
-      i = num_chunks++;
-      chunks[i].chunk_id = AMDGPU_CHUNK_ID_FENCE;
-      chunks[i].length_dw = sizeof(struct drm_amdgpu_cs_chunk_fence) / 4;
-      chunks[i].chunk_data = (uint64_t)(uintptr_t)&chunk_data[i];
-
-      /* Need to reserve 4 QWORD for user fence:
-       *   QWORD[0]: completed fence
-       *   QWORD[1]: preempted fence
-       *   QWORD[2]: reset fence
-       *   QWORD[3]: preempted then reset
-       */
-      uint32_t offset = (request->ip_type * MAX_RINGS_PER_TYPE + request->ring) * 4;
-      ac_drm_cs_chunk_fence_info_to_data(radv_amdgpu_winsys_bo(ctx->fence_bo)->bo_handle, offset, &chunk_data[i]);
-   }
 
    if (sem_info->cs_emit_wait &&
        (sem_info->wait.timeline_syncobj_count || sem_info->wait.syncobj_count || *queue_syncobj_wait)) {

@@ -43,11 +43,6 @@
  * This file checks for invalid IR indicating a bug somewhere in the compiler.
  */
 
-/* Since this file is just a pile of asserts, don't bother compiling it if
- * we're not building a debug build.
- */
-#ifndef NDEBUG
-
 typedef struct {
    void *mem_ctx;
 
@@ -2553,10 +2548,31 @@ dump_errors(validate_state *state, const char *when)
 #endif
 
    simple_mtx_unlock(&fail_dump_mutex);
-
-   abort();
 }
 
+bool
+nir_validate_function(nir_function *func, const char *when)
+{
+   validate_state state;
+   bool ret = true;
+
+   init_validate_state(&state);
+
+   state.shader = func->shader;
+
+   validate_function(func, &state);
+
+   if (_mesa_hash_table_num_entries(state.errors) > 0) {
+      dump_errors(&state, when);
+      ret = false;
+   }
+
+   destroy_validate_state(&state);
+
+   return ret;
+}
+
+#ifndef NDEBUG
 void
 nir_validate_shader(nir_shader *shader, const char *when)
 {
@@ -2640,8 +2656,10 @@ nir_validate_shader(nir_shader *shader, const char *when)
    validate_assert(&state,
                    shader->info.min_subgroup_size <= shader->info.max_subgroup_size);
 
-   if (_mesa_hash_table_num_entries(state.errors) > 0)
+   if (_mesa_hash_table_num_entries(state.errors) > 0) {
       dump_errors(&state, when);
+      abort();
+   }
 
    destroy_validate_state(&state);
 }
@@ -2667,8 +2685,10 @@ nir_validate_ssa_dominance(nir_shader *shader, const char *when)
       validate_ssa_dominance(impl, &state);
    }
 
-   if (_mesa_hash_table_num_entries(state.errors) > 0)
+   if (_mesa_hash_table_num_entries(state.errors) > 0) {
       dump_errors(&state, when);
+      abort();
+   }
 
    destroy_validate_state(&state);
 }

@@ -15,20 +15,7 @@
 #include "appledri.h"
 #include "apple_glx_log.h"
 #include "apple_glx_surface_mask.h"
-
-/* SkyLight has no public map from a surface to its layer.  It puts the layer of each bound surface, with this name,
- * under a root layer with this name, in a CAContext of this process.  CAContext is SPI, so look it up at run time.
- */
-#define SURFACE_ROOT_NAME  @"Client-side CGSSurface-Above Root"
-#define SURFACE_LAYER_NAME @"kCGSAcceleratedSurfaceType_metalLayer"
-
-@protocol AppleGLXCAContextClass
-+ (NSArray *)allContexts;
-@end
-
-@protocol AppleGLXCAContext
-- (CALayer *)layer;
-@end
+#include "apple_os_workarounds.h"
 
 /* Regions for surfaces that have no entry yet.  The handler can get the region before the thread that creates the
  * surface registers it.
@@ -50,8 +37,8 @@ struct mask_entry
    unsigned int uid;
    struct mask_region region;
    uint64_t generation;         /* goes up with each new region */
-   CALayer *layer;              /* retained */
-   CALayer *masked_layer;       /* retained, the layer of the last mask */
+   CFTypeRef layer;             /* retained CALayer */
+   CFTypeRef masked_layer;      /* retained CALayer, the layer of the last mask */
    uint64_t mask_generation;    /* the region of the last mask */
 };
 
@@ -63,8 +50,13 @@ struct mask_pending
    struct mask_region region;
 };
 
-/* Lock order: the display lock, context_lock, layer_lock, mask_lock.
- * layer_lock keeps a bind on another thread out of the layer diff in end.
+/* Lock order:
+ *   GLX lock -> layer_lock -> { CGL drawable lock, mask_lock, CATransaction lock }
+ *   display lock -> mask_lock
+ *   apply_queue -> mask_lock
+ *
+ * layer_lock keeps a bind on another thread out of the layer diff in end, and encloses the CGL drawable lock taken by
+ * the bind between begin and end.  The CATransaction lock in apple_os_workarounds_copy_surface_layers() is a leaf lock.
  * mask_lock guards the entries and the ring.  No other lock is taken and no object is freed while it is held.
  * apply_queue runs every apply_mask, so its order is the order of the commits.  The queue takes mask_lock and no
  * Xlib lock.  The notify handler holds the display lock and must not wait for a commit, so it only queues the block.
@@ -124,7 +116,7 @@ is_tracked(CALayer *layer, const struct mask_entry *self)
    struct mask_entry *e;
 
    for (e = entries; e != NULL; e = e->next) {
-      if (e != self && e->layer == layer)
+      if (e != self && (__bridge CALayer *) e->layer == layer)
          return true;
    }
 
@@ -162,7 +154,7 @@ region_copy(struct mask_region *r, unsigned int width, unsigned int height, int 
    return true;
 }
 
-/* Return an autoreleased mask for the region, or nil for no mask. */
+/* Return a mask for the region, or nil for no mask. */
 static CALayer *
 make_mask(const struct mask_region *r)
 {
@@ -210,7 +202,7 @@ apply_mask(unsigned int uid)
 
    pthread_mutex_lock(&mask_lock);
    e = find_entry(uid);
-   if (e != NULL && e->region.valid && e->layer != nil &&
+   if (e != NULL && e->region.valid && e->layer != NULL &&
        (e->layer != e->masked_layer || e->generation != e->mask_generation)) {
       generation = e->generation;
       r = e->region;
@@ -220,7 +212,7 @@ apply_mask(unsigned int uid)
       if (r.boxes != NULL)
          memcpy(r.boxes, e->region.boxes, (size_t) r.nboxes * 4 * sizeof(short));
       if (r.boxes != NULL || !r.known || r.nboxes == 0)
-         layer = [e->layer retain];
+         layer = (__bridge CALayer *) e->layer;
       else
          copy_failed = true;
    }
@@ -244,17 +236,14 @@ apply_mask(unsigned int uid)
       pthread_mutex_lock(&mask_lock);
       e = find_entry(uid);
       if (e != NULL) {
-         old = e->masked_layer;
-         e->masked_layer = [layer retain];
+         old = CFBridgingRelease(e->masked_layer);
+         e->masked_layer = CFBridgingRetain(layer);
          e->mask_generation = generation;
       }
       pthread_mutex_unlock(&mask_lock);
 
       apple_glx_log_debug("%s: uid %u generation %llu boxes %d", __func__, uid,
                           (unsigned long long) generation, r.known ? r.nboxes : -1);
-
-      [old release];
-      [layer release];
    }
 
    free(r.boxes);
@@ -412,73 +401,53 @@ apple_glx_surface_mask_forget(unsigned int uid)
       region_free(&pending[i]);
 
    if (e != NULL) {
-      [e->layer release];
-      [e->masked_layer release];
+      CFTypeRef layer = e->layer;
+      CFTypeRef masked_layer = e->masked_layer;
+
       region_free(&e->region);
       free(e);
-   }
-}
 
-/* Return the surface layers of this process in a retained set, or nil. */
-static NSMutableSet *
-surface_layers(void)
-{
-   NSMutableSet *layers = [[NSMutableSet alloc] init];
-   Class cls = NSClassFromString(@"CAContext");
-
-   if (layers == nil || cls == Nil || ![cls respondsToSelector:@selector(allContexts)])
-      return layers;
-
-   @autoreleasepool {
-      for (id context in [(Class<AppleGLXCAContextClass>) cls allContexts]) {
-         CALayer *root;
-
-         if (![context respondsToSelector:@selector(layer)])
-            continue;
-
-         root = [(id<AppleGLXCAContext>) context layer];
-         if (![root.name isEqualToString:SURFACE_ROOT_NAME])
-            continue;
-
-         for (CALayer *layer in root.sublayers) {
-            if ([layer.name isEqualToString:SURFACE_LAYER_NAME])
-               [layers addObject:layer];
-         }
+      /* Release layers on apply_queue, so the notify handler runs no Core Animation teardown under the display lock. */
+      if (layer != NULL || masked_layer != NULL) {
+         dispatch_async(apply_queue, ^{
+            @autoreleasepool {
+               if (layer != NULL)
+                  CFRelease(layer);
+               if (masked_layer != NULL)
+                  CFRelease(masked_layer);
+            }
+         });
       }
    }
-
-   return layers;
 }
 
 void *
 apple_glx_surface_mask_begin(void)
 {
-   NSMutableSet *layers;
+   NSSet<CALayer *> *layers;
 
    if (!mask_in_use())
       return NULL;
 
    pthread_mutex_lock(&layer_lock);
 
-   layers = surface_layers();
+   layers = apple_os_workarounds_copy_surface_layers();
    if (layers == nil)
       pthread_mutex_unlock(&layer_lock);
 
-   return layers;
+   return (__bridge_retained void *) layers;
 }
 
-/* Find the layer of uid from the layers before and after the bind.  in_handler is true when the caller runs in the
- * notify handler, with the display lock held:
+/* Find the layer of uid from the layers before and after the bind:
  * 1. The one new layer that no other surface tracks.
  * 2. Else, if the tracked layer is gone, the one untracked layer with the size of the region.
  * 3. Else the tracked layer.  A rebind and an order-in keep the layer object.
  */
 void
-apple_glx_surface_mask_end(unsigned int uid, void *token, bool in_handler)
+apple_glx_surface_mask_end(unsigned int uid, void *token)
 {
-   NSSet *before = token;
-   NSMutableSet *after;
-   CALayer **layers = NULL, *chosen = nil, *old = nil;
+   CALayer *__unsafe_unretained *layers = NULL;
+   CALayer *__unsafe_unretained chosen = nil;
    CGSize *sizes = NULL;
    bool *is_new = NULL, found = false, missing = false;
    NSUInteger count, i, n = 0, matches;
@@ -488,11 +457,15 @@ apple_glx_surface_mask_end(unsigned int uid, void *token, bool in_handler)
       return;
 
    @autoreleasepool {
+      NSSet<CALayer *> *before = (__bridge_transfer NSSet<CALayer *> *) token;
+      NSSet<CALayer *> *after;
+      CALayer *old = nil;
+
       /* Read the layers here, so that no Core Animation call runs under mask_lock. */
-      after = surface_layers();
+      after = apple_os_workarounds_copy_surface_layers();
       count = [after count];
       if (count > 0) {
-         layers = calloc(count, sizeof(*layers));
+         layers = (CALayer *__unsafe_unretained *) calloc(count, sizeof(*layers));
          sizes = calloc(count, sizeof(*sizes));
          is_new = calloc(count, sizeof(*is_new));
          if (layers != NULL && sizes != NULL && is_new != NULL) {
@@ -514,7 +487,7 @@ apple_glx_surface_mask_end(unsigned int uid, void *token, bool in_handler)
 
          matches = 0;
          for (i = 0; i < n; i++) {
-            if (layers[i] == e->layer)
+            if (layers[i] == (__bridge CALayer *) e->layer)
                tracked_present = true;
             if (is_new[i] && !is_tracked(layers[i], e)) {
                chosen = layers[i];
@@ -538,32 +511,26 @@ apple_glx_surface_mask_end(unsigned int uid, void *token, bool in_handler)
             }
          }
 
-         if (chosen != nil && chosen != e->layer) {
-            old = e->layer;
-            e->layer = [chosen retain];
+         if (chosen != nil && chosen != (__bridge CALayer *) e->layer) {
+            old = CFBridgingRelease(e->layer);
+            e->layer = CFBridgingRetain(chosen);
          }
 
-         missing = e->region.valid && e->layer == nil;
+         missing = e->region.valid && e->layer == NULL;
       }
       pthread_mutex_unlock(&mask_lock);
+      pthread_mutex_unlock(&layer_lock);
 
-      [old release];
       free(layers);
       free(sizes);
       free(is_new);
-      [after release];
-      [before release];
-
-      pthread_mutex_unlock(&layer_lock);
+      (void) old;
    }
 
    if (missing && !__atomic_exchange_n(&missing_logged, true, __ATOMIC_RELAXED))
       apple_glx_log_info("%s: no layer found for uid %u", __func__, uid);
 
-   /* The handler holds the display lock, so it must not commit.  The other callers bind on a GL thread, and mask
-    * before the next frame shows.
-    */
-   if (found) {
-      apply_mask_on_queue(uid, !in_handler);
-   }
+   /* Callers bind on a GL thread, so apply the mask synchronously before the next frame is shown. */
+   if (found)
+      apply_mask_on_queue(uid, true);
 }

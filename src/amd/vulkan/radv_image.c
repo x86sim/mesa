@@ -844,7 +844,8 @@ radv_image_bo_set_metadata(struct radv_device *device, struct radv_image *image,
 
    radv_make_texture_descriptor(device, image, false, (VkImageViewType)image->vk.image_type, plane_format,
                                 &fixedmapping, 0, image->vk.mip_levels - 1, 0, image->vk.array_layers - 1, plane_width,
-                                plane_height, image->vk.extent.depth, 0.0f, desc, NULL, NULL, NULL, false, false);
+                                plane_height, image->vk.extent.depth, 0.0f, desc, NULL, NULL, NULL, false, false,
+                                false);
 
    radv_set_mutable_tex_desc_fields(device, image, base_level_info, plane_id, 0, 0, surface->blk_w, false, false, false,
                                     false, desc, NULL, 0);
@@ -1173,11 +1174,11 @@ radv_image_get_first_mip_pipe_misaligned(const struct radv_device *device, const
    const struct radv_physical_device *pdev = radv_device_physical(device);
    uint32_t first_mip = UINT32_MAX;
 
-   /* Add a special case for mips in the metadata mip-tail for GFX11. */
-   if (pdev->info.gfx_level >= GFX11) {
-      if (image->vk.mip_levels > 1 && (radv_image_has_dcc(image) || radv_image_has_htile(image))) {
-         first_mip = image->planes[plane_id].surface.num_meta_levels;
-      }
+   assert(pdev->info.gfx_level >= GFX10 && pdev->info.gfx_level < GFX12);
+
+   /* Add a special case for mips in the metadata mip-tail. */
+   if (image->vk.mip_levels > 1 && (radv_image_has_dcc(image) || radv_image_has_htile(image))) {
+      first_mip = image->planes[plane_id].surface.num_meta_levels;
    }
 
    VkFormat fmt = radv_image_get_plane_format(pdev, image, plane_id);
@@ -2160,4 +2161,116 @@ radv_image_get_cmask_clear_copy_buffer_range(const struct radv_image *image, uns
     * if the layer count is not aligned to cmask_slices_per_group.
     */
    *size = return_remainder ? cmask_size - slice_offset : slice_size * layer_count;
+}
+
+void
+radv_image_get_fmask_clear_range(const struct radv_image *image, unsigned z, unsigned layer_count, uint64_t *offset,
+                                 uint64_t *size)
+{
+   const uint64_t fmask_offset_layer0 = image->planes[0].surface.fmask_offset;
+   const unsigned slice_size = image->planes[0].surface.fmask_slice_size;
+
+   *offset = fmask_offset_layer0 + slice_size * z;
+   *size = slice_size * layer_count;
+}
+
+void
+radv_image_get_htile_clear_range(ASSERTED const struct radv_device *device, const struct radv_image *image,
+                                 bool all_levels, uint32_t level, uint32_t base_layer, uint32_t layer_count,
+                                 uint64_t *offset, uint64_t *size)
+{
+   ASSERTED const struct radv_physical_device *pdev = radv_device_physical(device);
+   const struct radeon_surf *surf = &image->planes[0].surface;
+
+   *offset = surf->meta_offset + surf->meta_slice_size * base_layer;
+
+   if (all_levels) {
+      assert(pdev->info.gfx_level >= GFX10 || image->vk.mip_levels == 1);
+      /* Each layer is a separate mip tree, so all levels of consecutive layers are contiguous. */
+      *size = surf->meta_slice_size * layer_count;
+   } else {
+      /* A single level of multiple layers isn't contiguous. */
+      assert(pdev->info.gfx_level >= GFX10 && layer_count == 1);
+
+      *offset += surf->u.gfx9.meta_levels[level].offset;
+      *size = surf->u.gfx9.meta_levels[level].size;
+   }
+}
+
+void
+radv_image_get_dcc_clear_range(const struct radv_device *device, const struct radv_image *image, uint32_t level,
+                               uint32_t base_layer, uint32_t layer_count, uint64_t *offset, uint64_t *size)
+{
+   const struct radv_physical_device *pdev = radv_device_physical(device);
+   const struct radeon_surf *surf = &image->planes[0].surface;
+
+   *offset = surf->meta_offset;
+
+   if (pdev->info.gfx_level >= GFX10) {
+      *offset += surf->meta_slice_size * base_layer + surf->u.gfx9.meta_levels[level].offset;
+      *size = surf->u.gfx9.meta_levels[level].size * layer_count;
+   } else if (pdev->info.gfx_level == GFX9) {
+      assert(level == 0 && base_layer == 0 && layer_count == image->vk.array_layers);
+      *size = surf->meta_size;
+   } else {
+      const struct legacy_surf_dcc_level *dcc_level = &surf->u.legacy.color.dcc_level[level];
+
+      *offset += dcc_level->dcc_offset + dcc_level->dcc_slice_fast_clear_size * base_layer;
+      *size = dcc_level->dcc_slice_fast_clear_size * layer_count;
+   }
+}
+
+bool
+radv_image_need_dcc_fixup(const struct radv_device *device, const struct radv_image *image, uint32_t *dcc_fixup_offset)
+{
+   const struct radv_physical_device *pdev = radv_device_physical(device);
+
+   if (pdev->info.gfx_level != GFX8)
+      return false;
+
+   /* Compute the size of all fast clearable DCC levels. */
+   for (unsigned i = 0; i < image->planes[0].surface.num_meta_levels; i++) {
+      const struct legacy_surf_dcc_level *dcc_level = &image->planes[0].surface.u.legacy.color.dcc_level[i];
+      unsigned dcc_fast_clear_size = dcc_level->dcc_slice_fast_clear_size * image->vk.array_layers;
+
+      if (!dcc_fast_clear_size)
+         break;
+
+      *dcc_fixup_offset = dcc_level->dcc_offset + dcc_fast_clear_size;
+   }
+
+   /* Initialize the mipmap levels without DCC. */
+   return *dcc_fixup_offset != image->planes[0].surface.meta_size;
+}
+
+struct radv_color_metadata_init
+radv_image_get_color_metadata_init(const struct radv_device *device, const struct radv_image *image,
+                                   VkImageLayout src_layout, VkImageLayout dst_layout, unsigned dst_queue_mask,
+                                   const VkImageSubresourceRange *range)
+{
+   const bool dcc_enabled = radv_dcc_enabled(image, range->baseMipLevel);
+   struct radv_color_metadata_init init = {0};
+
+   if (dcc_enabled) {
+      init.dcc = true;
+      init.dcc_value = DCC_UNCOMPRESSED; /* Fully expanded mode. */
+
+      if (radv_layout_dcc_compressed(device, image, range->baseMipLevel, dst_layout, dst_queue_mask))
+         init.dcc_value = DCC_CLEAR_0000;
+   }
+
+   init.clear_metadata = radv_image_has_cmask(image) || dcc_enabled;
+   init.dcc_metadata = dcc_enabled && radv_image_use_dcc_predication(device, image);
+
+   /* Skip redundant operations when the image is already zero-initialized. */
+   if (src_layout == VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT) {
+      uint32_t dcc_fixup_offset = 0;
+
+      init.dcc = init.dcc_value != DCC_CLEAR_0000 || radv_image_need_dcc_fixup(device, image, &dcc_fixup_offset);
+      if (init.dcc_value == DCC_UNCOMPRESSED)
+         init.dcc_metadata = false;
+      init.clear_metadata = false;
+   }
+
+   return init;
 }

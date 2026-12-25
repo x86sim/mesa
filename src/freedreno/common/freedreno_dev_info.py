@@ -42,6 +42,7 @@ class CCUColorCacheFraction(Enum):
     THREE_QUARTER = 3  # a8xx_gen2 and later
 
 quirk_names = {
+    "QCTDD04741152": "prede_jp_sync",
     "QCTDD05884411": "stencil_toggle",
     "QCTDD06363318": "movs_half",
     "QCTDD07824087": "alias_fp_hp",
@@ -201,7 +202,9 @@ class A3xxGPUInfo(GPUInfo):
             # Per-SP pvtmem size the blob programs, in units of per-fiber size.
             fibers_per_sp = 512,
             threadsize_base = 8,
-            reg_size_vec4 = 96, # TODO: confirm this
+            # Measured on a306 with double-threadsize compute: the number of
+            # resident waves is 2 * floor(64 / (2 * footprint)), up to 16.
+            reg_size_vec4 = 64,
             gmem_size = gmem_size,
         )
 

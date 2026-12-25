@@ -826,7 +826,6 @@ struct pipe_shader_caps {
    unsigned max_hw_atomic_counter_buffers;
    unsigned supported_irs;
 
-   bool cont_supported;
    bool indirect_temp_addr;
    bool indirect_const_addr;
    bool subroutines; /* BGNSUB, ENDSUB, CAL, RET */
@@ -839,7 +838,6 @@ struct pipe_shader_caps {
    bool int16;
    bool glsl_16bit_consts;
    bool glsl_16bit_load_dst; /* fp16 or int16 is AND'ed with this */
-   bool tgsi_sqrt_supported;
    bool tgsi_any_inout_decl_range;
 };
 

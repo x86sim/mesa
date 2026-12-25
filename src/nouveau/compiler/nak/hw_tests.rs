@@ -215,6 +215,7 @@ impl<'a> TestShaderBuilder<'a> {
             smem_size: self.shared_size,
         };
         let info = ShaderInfo {
+            internal: true,
             max_warps_per_sm: 0,
             num_gprs: 0,
             num_control_barriers: 0,
@@ -3238,5 +3239,60 @@ pub fn test_xorsign() {
                     || src_af.is_nan() && f32_eq(fres, -fres_fmin_fmax)),
             "expected: {fres_fmax_fmin:e} ({res_fmax_fmin:x}) got: {fres:e} ({res:x}), inputs: {src_af:e} ({src_au:x}), {src_bf:e} ({src_bu:x})"
         );
+    }
+}
+
+#[test]
+fn test_fswzadd() {
+    let run = RunSingleton::get();
+    let mut a = Acorn::new();
+    if run.sm.sm() < 50 {
+        return;
+    }
+
+    use FSwzAddOp::*;
+    let ops_list = [
+        [Add, Add, Add, Add],
+        [SubRight, SubRight, SubRight, SubRight],
+        [SubLeft, SubLeft, SubLeft, SubLeft],
+        [MoveLeft, MoveLeft, MoveLeft, MoveLeft],
+        [Add, SubRight, SubLeft, MoveLeft],
+    ];
+
+    for ops in ops_list {
+        let mut b = TestShaderBuilder::new(&run.sm);
+
+        let src_a: Src = b.ld_test_data(0, MemType::B32).into();
+        let src_b: Src = b.ld_test_data(4, MemType::B32).into();
+
+        let result = b.alloc_ssa(RegFile::GPR);
+        let op = OpFSwzAdd {
+            dst: result.into(),
+            srcs: [src_a, src_b],
+            ops,
+
+            rnd_mode: FRndMode::NearestEven,
+            ftz: false,
+            deriv_mode: TexDerivMode::NonDivergent,
+        };
+        b.push_op(op.clone());
+
+        b.st_test_data(8, MemType::B32, result.into());
+
+        let bin = b.compile();
+
+        let mut data = Vec::new();
+        for _ in 0..100 {
+            data.push([a.get_u16() as f32, a.get_u16() as f32, 0.0]);
+        }
+
+        run.run.run(&bin, &mut data).unwrap();
+
+        for (i, d) in data.into_iter().enumerate() {
+            let lane = (i % 32).try_into().unwrap();
+            let actual = d[2];
+            let expected = op.fold(d[0], d[1], lane);
+            assert_eq!(actual, expected);
+        }
     }
 }

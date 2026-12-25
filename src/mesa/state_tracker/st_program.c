@@ -623,6 +623,8 @@ st_translate_vertex_program(struct st_context *st,
       prog->serialized_nir = NULL;
    }
    free(prog->base_serialized_nir);
+   prog->base_serialized_nir = NULL;
+   prog->base_serialized_nir_size = 0;
 
    prog->state.type = PIPE_SHADER_IR_NIR;
    if (prog->arb.Instructions)
@@ -641,7 +643,6 @@ static const struct nir_shader_compiler_options draw_nir_options = {
    .lower_fsat = true,
    .lower_bitfield_insert = true,
    .lower_bitfield_extract = true,
-   .lower_fdph = true,
    .lower_flrp16 = true,
    .lower_fmod = true,
    .lower_hadd = true,
