@@ -1367,7 +1367,7 @@ jay_flag_type(jay_function *func)
 }
 
 /* Represents an allocated register number with file in the top 3 bits. */
-typedef uint16_t jay_reg;
+typedef uint32_t jay_reg;
 
 /**
  * Represents a contiguous set of registers that may be clobbered for lowering
@@ -1379,7 +1379,7 @@ struct jay_temp {
    uint16_t n;
 } PACKED;
 
-static_assert(sizeof(struct jay_temp) == 4);
+static_assert(sizeof(struct jay_temp) == 6);
 
 /** Represents a set of registers that may be clobbered for lowering swaps */
 struct jay_temp_regs {
@@ -1801,6 +1801,16 @@ jay_source_last_use_bit(const jay_def *srcs, unsigned src_idx)
       jay_archive(shader, #pass, __COUNTER__);                                 \
       jay_validate(shader, #pass);                                             \
    } while (0)
+
+#define JAY_TRY_PASS(shader, pass, ...)                                        \
+   ({                                                                          \
+      bool _ok = pass(shader, ##__VA_ARGS__);                                  \
+      if (_ok) {                                                               \
+         jay_archive(shader, #pass, __COUNTER__);                              \
+         jay_validate(shader, #pass);                                          \
+      }                                                                        \
+      _ok;                                                                     \
+   })
 
 #define JAY_DEFINE_FUNCTION_PASS(name, per_func)                               \
    void name(jay_shader *s)                                                    \
