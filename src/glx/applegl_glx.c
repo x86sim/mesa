@@ -38,8 +38,9 @@
 
 #include "glxclient.h"
 #include "glxextensions.h"
-#include "apple/apple_glx_context.h"
-#include "apple/apple_glx.h"
+#include "apple/applegl/apple_glx_context.h"
+#include "apple/applegl/apple_glx_glapi.h"
+#include "apple/applegl/apple_glx.h"
 #include "dri_common.h"
 #include "glx_error.h"
 
@@ -63,13 +64,13 @@ applegl_bind_context(
        gc ? gc->driContext : NULL, draw);
 
    if (error) {
-      apple_glx_log_error("%s: apple_glx_make_current_context failed", __func__);
+      apple_log_error("%s: apple_glx_make_current_context failed", __func__);
       return 1; /* GLXBadContext is the same as Success (0) */
    }
 
-   apple_glx_log_debug("%s: apple_glx_make_current_context succeeded", __func__);
+   apple_log_debug("%s: apple_glx_make_current_context succeeded", __func__);
 
-   apple_mesa_glapi_set_dispatch();
+   apple_glx_glapi_set_dispatch();
 
    return Success;
 }
@@ -88,9 +89,9 @@ applegl_unbind_context(struct glx_context *gc)
 
    error = apple_glx_make_current_context(dpy, (gc != &dummyContext) ? gc->driContext : NULL, NULL, None);
    if (error) {
-      apple_glx_log_error("%s: apple_glx_make_current_context failed", __func__);
+      apple_log_error("%s: apple_glx_make_current_context failed", __func__);
    } else {
-      apple_glx_log_debug("%s: apple_glx_make_current_context succeeded", __func__);
+      apple_log_debug("%s: apple_glx_make_current_context succeeded", __func__);
    }
 }
 
@@ -109,13 +110,13 @@ applegl_rebind_context(struct glx_context *gc, struct glx_context *old,
        gc->driContext, draw);
 
    if (error) {
-      apple_glx_log_error("%s: apple_glx_make_current_context failed", __func__);
+      apple_log_error("%s: apple_glx_make_current_context failed", __func__);
       return !Success;
    }
 
-   apple_glx_log_debug("%s: apple_glx_make_current_context succeeded", __func__);
+   apple_log_debug("%s: apple_glx_make_current_context succeeded", __func__);
 
-   apple_mesa_glapi_set_dispatch();
+   apple_glx_glapi_set_dispatch();
 
    return Success;
 }
