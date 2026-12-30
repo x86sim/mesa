@@ -2331,8 +2331,10 @@ add_def_to_worklist(nir_def *def, void *state)
       if (nir_src_is_if(src)) {
          nir_if *nif = nir_src_use_if(src);
          nir_foreach_block_in_cf_node(block, &nif->cf_node) {
-            nir_foreach_instr(instr, block)
-               nir_instr_worklist_push_tail(state, instr);
+            nir_foreach_instr(instr, block) {
+               if (!instr->pass_flags)
+                  nir_instr_worklist_push_tail(state, instr);
+            }
          }
       } else
          nir_instr_worklist_push_tail(state, nir_src_use_instr(src));
@@ -2378,7 +2380,7 @@ set_input_bits(struct dxil_module *mod, nir_intrinsic_instr *intr, BITSET_WORD *
 }
 
 static bool
-set_output_bits(struct dxil_module *mod, nir_intrinsic_instr *intr, BITSET_WORD *input_bits, uint32_t **tables, const uint32_t *table_sizes)
+set_output_bits(struct dxil_module *mod, nir_intrinsic_instr *intr, const BITSET_WORD *input_bits, uint32_t **tables, const uint32_t *table_sizes)
 {
    bool any_bits_set = false;
    nir_src *row_src = intr->intrinsic == nir_intrinsic_store_per_vertex_output ? &intr->src[2] : &intr->src[1];
@@ -2412,17 +2414,31 @@ set_output_bits(struct dxil_module *mod, nir_intrinsic_instr *intr, BITSET_WORD 
    return any_bits_set;
 }
 
+struct io_load {
+   nir_intrinsic_instr *intr;
+   uint32_t **tables;
+   const uint32_t *table_sizes;
+   /* Which input components it loads */
+   BITSET_DECLARE(input_bits, 32 * DXIL_IO_ROW_COMPONENTS);
+   bool done;
+};
+
 static bool
-propagate_input_to_output_dependencies(struct dxil_module *mod, nir_intrinsic_instr *load_intr, uint32_t **tables, const uint32_t *table_sizes)
+propagate_input_to_output_dependencies(struct dxil_module *mod, struct io_load *loads, unsigned num_loads)
 {
-   /* Which input components are being loaded by this instruction */
-   BITSET_DECLARE(input_bits, 32 * DXIL_IO_ROW_COMPONENTS) = { 0 };
-   if (!set_input_bits(mod, load_intr, input_bits, &tables, &table_sizes))
-      return false;
+   const BITSET_WORD *input_bits = loads[0].input_bits;
+   uint32_t **tables = loads[0].tables;
+   const uint32_t *table_sizes = loads[0].table_sizes;
 
    nir_instr_worklist worklist;
    nir_instr_worklist_init(&worklist);
-   nir_instr_worklist_push_tail(&worklist, &load_intr->instr);
+   /* What any of the loads of the same components reaches */
+   for (unsigned i = 0; i < num_loads; i++) {
+      if (loads[i].tables == tables && BITSET_EQUAL(loads[i].input_bits, loads[0].input_bits)) {
+         nir_instr_worklist_push_tail(&worklist, &loads[i].intr->instr);
+         loads[i].done = true;
+      }
+   }
    bool any_bits_set = false;
    nir_foreach_instr_in_worklist(instr, &worklist) {
       if (instr->pass_flags)
@@ -2494,6 +2510,8 @@ dxil_nir_analyze_io_dependencies(struct dxil_module *mod, nir_shader *s)
       assert(func->is_entrypoint || s->info.stage == MESA_SHADER_TESS_CTRL);
 
       /* Pass 1: input/view ID -> output dependencies */
+      struct util_dynarray loads;
+      util_dynarray_init(&loads, NULL);
       nir_foreach_block(block, func->impl) {
          nir_foreach_instr(instr, block) {
             if (instr->type != nir_instr_type_intrinsic)
@@ -2513,10 +2531,20 @@ dxil_nir_analyze_io_dependencies(struct dxil_module *mod, nir_shader *s)
                continue;
             }
 
-            clear_pass_flags(func->impl);
-            any_bits_set |= propagate_input_to_output_dependencies(mod, intr, tables, table_sizes);
+            struct io_load load = { .intr = intr, .tables = tables, .table_sizes = table_sizes };
+            if (set_input_bits(mod, intr, load.input_bits, &load.tables, &load.table_sizes))
+               util_dynarray_append(&loads, load);
          }
       }
+
+      struct io_load *end = util_dynarray_end(&loads);
+      for (struct io_load *load = util_dynarray_begin(&loads); load < end; load++) {
+         if (load->done)
+            continue;
+         clear_pass_flags(func->impl);
+         any_bits_set |= propagate_input_to_output_dependencies(mod, load, end - load);
+      }
+      util_dynarray_fini(&loads);
 
       /* Pass 2: output -> output dependencies */
       /* TODO */

@@ -6416,48 +6416,65 @@ lower_mem_access_bit_sizes_cb(nir_intrinsic_op intrin,
 static void
 optimize_nir(struct nir_shader *s, const struct nir_to_dxil_options *opts)
 {
-   bool progress;
+   /* A large shader finds something to improve in each round for a long time, and every pass
+    * walks all of it. What the driver's own compiler gets hardly gets better after two rounds,
+    * so only the passes that DXIL needs go on for as long as they find something.
+    */
+   const unsigned max_opt_rounds = 2;
+   struct set *skip = _mesa_pointer_set_create(NULL);
+   bool progress, lowered;
+   unsigned round = 0;
    do {
-      progress = false;
-      NIR_PASS(progress, s, nir_lower_vars_to_ssa);
-      NIR_PASS(progress, s, nir_lower_indirect_derefs_to_if_else_trees,
+      progress = lowered = false;
+      NIR_LOOP_PASS_NOT_IDEMPOTENT(lowered, skip, s, nir_lower_vars_to_ssa);
+      NIR_LOOP_PASS_NOT_IDEMPOTENT(lowered, skip, s, nir_lower_indirect_derefs_to_if_else_trees,
                nir_var_function_temp, 4);
-      NIR_PASS(progress, s, nir_lower_alu_to_scalar, NULL, NULL);
-      NIR_PASS(progress, s, nir_opt_copy_prop);
-      NIR_PASS(progress, s, nir_opt_copy_prop_vars);
-      NIR_PASS(progress, s, nir_lower_bit_size, lower_bit_size_callback, (void*)opts);
-      NIR_PASS(progress, s, dxil_nir_lower_8bit_conv);
+      NIR_LOOP_PASS_NOT_IDEMPOTENT(lowered, skip, s, nir_lower_alu_to_scalar, NULL, NULL);
+      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, s, nir_opt_copy_prop);
+      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, s, nir_opt_copy_prop_vars);
+      NIR_LOOP_PASS_NOT_IDEMPOTENT(lowered, skip, s, nir_lower_bit_size, lower_bit_size_callback, (void*)opts);
+      NIR_LOOP_PASS_NOT_IDEMPOTENT(lowered, skip, s, dxil_nir_lower_8bit_conv);
       if (opts->lower_int16)
-         NIR_PASS(progress, s, dxil_nir_lower_16bit_conv);
-      NIR_PASS(progress, s, nir_opt_remove_phis);
-      NIR_PASS(progress, s, nir_opt_dce);
-      NIR_PASS(progress, s, nir_opt_if,
+         NIR_LOOP_PASS_NOT_IDEMPOTENT(lowered, skip, s, dxil_nir_lower_16bit_conv);
+      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, s, nir_opt_remove_phis);
+      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, s, nir_opt_dce);
+      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, s, nir_opt_if,
                nir_opt_if_optimize_phi_true_false | nir_opt_if_avoid_64bit_phis);
-      NIR_PASS(progress, s, nir_opt_dead_cf);
-      NIR_PASS(progress, s, nir_opt_cse);
+      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, s, nir_opt_dead_cf);
+      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, s, nir_opt_cse);
 
       nir_opt_peephole_select_options peephole_select_options = {
          .limit = 8,
          .indirect_load_ok = true,
          .expensive_alu_ok = true,
       };
-      NIR_PASS(progress, s, nir_opt_peephole_select, &peephole_select_options);
+      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, s, nir_opt_peephole_select, &peephole_select_options);
+      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, s, nir_opt_algebraic);
+      NIR_LOOP_PASS_NOT_IDEMPOTENT(lowered, skip, s, dxil_nir_algebraic);
+      if (s->options->lower_int64_options)
+         NIR_LOOP_PASS_NOT_IDEMPOTENT(lowered, skip, s, nir_lower_int64);
+      NIR_LOOP_PASS_NOT_IDEMPOTENT(lowered, skip, s, nir_lower_alu);
+      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, s, nir_opt_constant_folding);
+      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, s, nir_opt_undef);
+      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, s, nir_opt_deref);
+      NIR_LOOP_PASS_NOT_IDEMPOTENT(lowered, skip, s, dxil_nir_lower_upcast_phis, opts->lower_int16 ? 32 : 16);
+      NIR_LOOP_PASS_NOT_IDEMPOTENT(lowered, skip, s, nir_lower_64bit_phis);
+      NIR_LOOP_PASS_NOT_IDEMPOTENT(lowered, skip, s, nir_lower_all_phis_to_scalar);
+      NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, s, nir_opt_loop_unroll);
+      NIR_LOOP_PASS_NOT_IDEMPOTENT(lowered, skip, s, nir_lower_pack);
+      NIR_LOOP_PASS_NOT_IDEMPOTENT(lowered, skip, s, dxil_nir_remove_oob_array_accesses);
+      NIR_LOOP_PASS_NOT_IDEMPOTENT(lowered, skip, s, nir_lower_system_values);
+   } while (lowered || (progress && ++round < max_opt_rounds));
+   _mesa_set_destroy(skip, NULL);
+
+   /* It lowers, too: what the last round left has to be gone */
+   do {
+      progress = false;
       NIR_PASS(progress, s, nir_opt_algebraic);
       NIR_PASS(progress, s, dxil_nir_algebraic);
-      if (s->options->lower_int64_options)
-         NIR_PASS(progress, s, nir_lower_int64);
-      NIR_PASS(progress, s, nir_lower_alu);
       NIR_PASS(progress, s, nir_opt_constant_folding);
-      NIR_PASS(progress, s, nir_opt_undef);
-      NIR_PASS(progress, s, nir_opt_deref);
-      NIR_PASS(progress, s, dxil_nir_lower_upcast_phis, opts->lower_int16 ? 32 : 16);
-      NIR_PASS(progress, s, nir_lower_64bit_phis);
-      NIR_PASS(progress, s, nir_lower_all_phis_to_scalar);
-      NIR_PASS(progress, s, nir_opt_loop_unroll);
-      NIR_PASS(progress, s, nir_lower_pack);
-      NIR_PASS(progress, s, dxil_nir_remove_oob_array_accesses);
-      NIR_PASS(progress, s, nir_lower_system_values);
    } while (progress);
+   NIR_PASS(_, s, nir_opt_dce);
 
    do {
       progress = false;
