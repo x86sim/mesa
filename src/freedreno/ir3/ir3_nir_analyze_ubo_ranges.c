@@ -22,6 +22,8 @@ get_ubo_load_range(nir_shader *nir, nir_intrinsic_instr *instr,
     */
    if (nir_src_is_const(instr->src[1])) {
       offset = nir_src_as_uint(instr->src[1]);
+      if (nir_intrinsic_has_base(instr))
+         offset += nir_intrinsic_base(instr);
       if (nir_intrinsic_has_offset_shift(instr))
          offset <<= nir_intrinsic_offset_shift(instr);
       size = nir_intrinsic_dest_components(instr) * 4;
@@ -31,8 +33,17 @@ get_ubo_load_range(nir_shader *nir, nir_intrinsic_instr *instr,
    if (size == ~0)
       return false;
 
+   /* It is implicitly assumed in multiple places that `start <= end` so make
+    * sure the calculation of `end` doesn't overflow. This usually cannot happen
+    * since the maximum UBO size is much smaller than that but can be triggered
+    * with large out-of-bounds constant offsets.
+    */
+   uint64_t end = align64((uint64_t)offset + (uint64_t)size, alignment * 16);
+   if (end > UINT32_MAX)
+      return false;
+
    r->start = ROUND_DOWN_TO(offset, alignment * 16);
-   r->end = align(offset + size, alignment * 16);
+   r->end = (uint32_t)end;
 
    return true;
 }
