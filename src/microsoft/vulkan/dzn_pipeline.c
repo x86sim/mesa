@@ -1089,6 +1089,76 @@ dzn_graphics_pipeline_hash_attribs(D3D12_INPUT_ELEMENT_DESC *attribs,
    _mesa_blake3_final(&ctx, result);
 }
 
+/* A compile of a graphics pipeline's shaders that other threads may be asked for meanwhile: pipelines that differ
+ * only in what the shaders do not depend on (a write mask, a render pass) are often created side by side, and a
+ * large shader takes seconds. The first thread compiles, the others wait and find the result in their caches.
+ */
+struct dzn_shared_compile {
+   struct list_head link;      /* in the device's running compiles, or in the waiters of the one it waits for */
+   struct list_head waiters;
+   const uint8_t *hash;
+   struct vk_pipeline_cache *cache;
+   bool running, ended;
+};
+
+/* Whether the calling thread is to compile the pipeline of `compile`'s hash. False once another thread that was
+ * compiling it has ended, with the result in `compile`'s cache unless that failed.
+ */
+static bool
+dzn_shared_compile_begin(struct dzn_device *device, struct dzn_shared_compile *compile)
+{
+   mtx_lock(&device->compiles.lock);
+   list_for_each_entry(struct dzn_shared_compile, other, &device->compiles.running, link) {
+      if (memcmp(other->hash, compile->hash, BLAKE3_KEY_LEN))
+         continue;
+
+      compile->ended = false;
+      list_addtail(&compile->link, &other->waiters);
+      while (!compile->ended)
+         cnd_wait(&device->compiles.ended, &device->compiles.lock);
+      mtx_unlock(&device->compiles.lock);
+      return false;
+   }
+
+   list_inithead(&compile->waiters);
+   list_addtail(&compile->link, &device->compiles.running);
+   compile->running = true;
+   mtx_unlock(&device->compiles.lock);
+   return true;
+}
+
+/* Ends a compile this thread began: what it added to its cache goes to those of the threads that waited. */
+static void
+dzn_shared_compile_end(struct dzn_device *device, struct dzn_shared_compile *compile,
+                       struct dzn_graphics_pipeline *pipeline, VkResult result,
+                       uint32_t vert_input_count, const uint8_t *const *dxil_hashes)
+{
+   if (!compile->running)
+      return;
+
+   mtx_lock(&device->compiles.lock);
+   list_del(&compile->link);
+   mtx_unlock(&device->compiles.lock);
+
+   /* No thread can join the waiters any more, and those there sleep until `ended`. */
+   list_for_each_entry(struct dzn_shared_compile, waiter, &compile->waiters, link) {
+      if (result != VK_SUCCESS || waiter->cache == compile->cache)
+         continue;
+      for (uint32_t stage = 0; stage < MESA_VULKAN_SHADER_STAGES; stage++) {
+         if (pipeline->templates.shaders[stage].bc)
+            dzn_pipeline_cache_add_dxil_shader(waiter->cache, dxil_hashes[stage], stage,
+                                               pipeline->templates.shaders[stage].bc);
+      }
+      dzn_pipeline_cache_add_gfx_pipeline(pipeline, waiter->cache, vert_input_count, compile->hash, dxil_hashes);
+   }
+
+   mtx_lock(&device->compiles.lock);
+   list_for_each_entry(struct dzn_shared_compile, waiter, &compile->waiters, link)
+      waiter->ended = true;
+   cnd_broadcast(&device->compiles.ended);
+   mtx_unlock(&device->compiles.lock);
+}
+
 static VkResult
 dzn_graphics_pipeline_compile_shaders(struct dzn_device *device,
                                       struct dzn_graphics_pipeline *pipeline,
@@ -1115,9 +1185,11 @@ dzn_graphics_pipeline_compile_shaders(struct dzn_device *device,
    const uint8_t *dxil_hashes[MESA_VULKAN_SHADER_STAGES] = { 0 };
    uint8_t attribs_hash[BLAKE3_KEY_LEN];
    uint8_t pipeline_hash[BLAKE3_KEY_LEN];
+   struct dzn_shared_compile shared = { .hash = pipeline_hash, .cache = cache };
+   uint32_t vert_input_count = 0;
    mesa_shader_stage last_raster_stage = MESA_SHADER_NONE;
    uint32_t active_stage_mask = 0;
-   VkResult ret;
+   VkResult ret = VK_SUCCESS;
 
    /* First step: collect stage info in a table indexed by mesa_shader_stage
     * so we can iterate over stages in pipeline order or reverse pipeline
@@ -1222,13 +1294,15 @@ dzn_graphics_pipeline_compile_shaders(struct dzn_device *device,
       _mesa_blake3_final(&pipeline_hash_ctx, pipeline_hash);
 
       bool cache_hit;
-      ret = dzn_pipeline_cache_lookup_gfx_pipeline(pipeline, cache, pipeline_hash,
-                                                   &cache_hit);
-      if (ret != VK_SUCCESS)
-         return ret;
+      do {
+         ret = dzn_pipeline_cache_lookup_gfx_pipeline(pipeline, cache, pipeline_hash,
+                                                      &cache_hit);
+         if (ret != VK_SUCCESS)
+            return ret;
 
-      if (cache_hit)
-         return VK_SUCCESS;
+         if (cache_hit)
+            return VK_SUCCESS;
+      } while (!dzn_shared_compile_begin(device, &shared));
    }
 
    /* Second step: get NIR shaders for all stages. */
@@ -1280,7 +1354,7 @@ dzn_graphics_pipeline_compile_shaders(struct dzn_device *device,
                                         &options, &metadata,
                                         &pipeline->templates.shaders[stage].nir);
       if (ret != VK_SUCCESS)
-         return ret;
+         goto out;
 
       if (stage == MESA_SHADER_VERTEX)
          pipeline->needs_draw_sysvals = metadata.needs_draw_sysvals;
@@ -1387,7 +1461,7 @@ dzn_graphics_pipeline_compile_shaders(struct dzn_device *device,
          D3D12_SHADER_BYTECODE bc;
          ret = dzn_pipeline_cache_lookup_dxil_shader(cache, stages[stage].dxil_hash, &cached_stage, &bc);
          if (ret != VK_SUCCESS)
-            return ret;
+            goto out;
 
          if (cached_stage != MESA_SHADER_NONE) {
             assert(cached_stage == stage);
@@ -1399,7 +1473,6 @@ dzn_graphics_pipeline_compile_shaders(struct dzn_device *device,
       }
    }
 
-   uint32_t vert_input_count = 0;
    if (pipeline->templates.shaders[MESA_SHADER_VERTEX].nir) {
       /* Now, declare one D3D12_INPUT_ELEMENT_DESC per VS input variable, so
        * we can handle location overlaps properly.
@@ -1455,7 +1528,7 @@ dzn_graphics_pipeline_compile_shaders(struct dzn_device *device,
 
       ret = dzn_pipeline_compile_shader(device, pipeline->templates.shaders[stage].nir, prev_stage_output_clip_size, slot);
       if (ret != VK_SUCCESS)
-         return ret;
+         goto out;
 
       pipeline->templates.shaders[stage].bc = slot;
 
@@ -1467,7 +1540,9 @@ dzn_graphics_pipeline_compile_shaders(struct dzn_device *device,
       dzn_pipeline_cache_add_gfx_pipeline(pipeline, cache, vert_input_count, pipeline_hash,
                                           dxil_hashes);
 
-   return VK_SUCCESS;
+out:
+   dzn_shared_compile_end(device, &shared, pipeline, ret, vert_input_count, dxil_hashes);
+   return ret;
 }
 
 VkFormat

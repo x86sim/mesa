@@ -361,6 +361,13 @@ struct dzn_device {
    bool bindless;
    bool support_static_samplers;
    struct dzn_device_descriptor_heap device_heaps[NUM_POOL_TYPES];
+
+   /* The graphics pipelines whose shaders are being compiled (struct dzn_shared_compile) */
+   struct {
+      mtx_t lock;
+      cnd_t ended;
+      struct list_head running;
+   } compiles;
 };
 
 void dzn_meta_finish(struct dzn_device *device);

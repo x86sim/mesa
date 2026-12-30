@@ -2479,6 +2479,8 @@ dzn_device_destroy(struct dzn_device *device, const VkAllocationCallbacks *pAllo
    if (device->dev13)
       ID3D12Device1_Release(device->dev13);
 
+   cnd_destroy(&device->compiles.ended);
+   mtx_destroy(&device->compiles.lock);
    vk_device_finish(&device->vk);
    vk_free2(&instance->vk.alloc, pAllocator, device);
 }
@@ -2642,6 +2644,10 @@ dzn_device_create(struct dzn_physical_device *pdev,
    if (!vk_multialloc_zalloc2(&ma, &instance->vk.alloc, pAllocator,
                               VK_SYSTEM_ALLOCATION_SCOPE_DEVICE))
       return vk_error(pdev, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   mtx_init(&device->compiles.lock, mtx_plain);
+   cnd_init(&device->compiles.ended);
+   list_inithead(&device->compiles.running);
 
    struct vk_device_dispatch_table dispatch_table;
 
