@@ -2381,6 +2381,7 @@ get_cast_op(nir_alu_instr *alu)
 
    /* float -> float */
    case nir_op_f2f16_rtz:
+   case nir_op_f2f16_rtne:
    case nir_op_f2f16:
    case nir_op_f2fmp:
    case nir_op_f2f32:
@@ -3064,6 +3065,7 @@ emit_alu(struct ntd_context *ctx, nir_alu_instr *alu)
    case nir_op_i2f16:
    case nir_op_i2fmp:
    case nir_op_f2f16_rtz:
+   case nir_op_f2f16_rtne:
    case nir_op_f2f16:
    case nir_op_f2fmp:
    case nir_op_b2i32:

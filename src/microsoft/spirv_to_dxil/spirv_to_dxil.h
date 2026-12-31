@@ -195,6 +195,9 @@ struct dxil_spirv_runtime_conf {
    // Force sample rate shading on a fragment shader
    bool force_sample_rate_shading;
 
+   // DXIL leaves open how a conversion to a 16-bit float rounds. Set where it is known to round to nearest even.
+   bool f2f16_rounds_to_even;
+
    // View index needs to be lowered to a UBO lookup
    bool lower_view_index;
    // View index also needs to be forwarded to RT layer output

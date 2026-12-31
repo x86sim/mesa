@@ -43,6 +43,7 @@
 #include "vk_shader_module.h"
 #include "wsi_common.h"
 
+#include "util/u_call_once.h"
 #include "util/bitset.h"
 #include "util/blob.h"
 #include "util/hash_table.h"
@@ -368,9 +369,17 @@ struct dzn_device {
       cnd_t ended;
       struct list_head running;
    } compiles;
+
+   /* dzn_device_f2f16_rounds_to_even() */
+   struct {
+      util_once_flag once;
+      bool to_even;
+   } f2f16;
 };
 
 void dzn_meta_finish(struct dzn_device *device);
+
+bool dzn_device_f2f16_rounds_to_even(struct dzn_device *device);
 
 VkResult dzn_meta_init(struct dzn_device *device);
 

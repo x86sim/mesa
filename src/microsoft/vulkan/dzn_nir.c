@@ -607,6 +607,27 @@ dzn_nir_compute_stats_shader(const nir_shader_compiler_options *options)
    return b.shader;
 }
 
+/* Makes each of `count` 32-bit floats in a buffer a 16-bit one, as a shader that states no rounding does. */
+nir_shader *
+dzn_nir_f2f16_shader(const nir_shader_compiler_options *options, unsigned count)
+{
+   nir_builder b =
+      nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, options, "dzn_meta_f2f16()");
+   b.shader->info.workgroup_size[0] = 1;
+   b.shader->info.workgroup_size[1] = 1;
+   b.shader->info.workgroup_size[2] = 1;
+
+   nir_def *buf_desc = dzn_nir_create_bo_desc(&b, nir_var_mem_ssbo, 0, 0, "buf", 0);
+   for (unsigned i = 0; i < count; i++) {
+      nir_def *offset = nir_imm_int(&b, i * 4);
+      nir_def *val = nir_load_ssbo(&b, 1, 32, buf_desc, offset, .align_mul = 4);
+      nir_store_ssbo(&b, nir_u2u32(&b, nir_f2f16(&b, val)), buf_desc, offset,
+                     .write_mask = 0x1, .align_mul = 4);
+   }
+
+   return b.shader;
+}
+
 nir_shader *
 dzn_nir_blit_vs(void)
 {
