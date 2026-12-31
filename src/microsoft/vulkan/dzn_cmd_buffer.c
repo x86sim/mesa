@@ -3871,9 +3871,15 @@ dzn_cmd_buffer_update_sysvals(struct dzn_cmd_buffer *cmdbuf, uint32_t bindpoint)
    uint32_t sysval_cbv_param_idx = pipeline->root.sysval_cbv_param_idx;
 
    if (bindpoint == VK_PIPELINE_BIND_POINT_GRAPHICS) {
-      ID3D12GraphicsCommandList1_SetGraphicsRoot32BitConstants(cmdbuf->cmdlist, sysval_cbv_param_idx,
-                                                     sizeof(cmdbuf->state.sysvals.gfx) / 4,
-                                                     &cmdbuf->state.sysvals.gfx, 0);
+      const struct dzn_graphics_pipeline *gfx = (const struct dzn_graphics_pipeline *)pipeline;
+      uint32_t size = offsetof(struct dxil_spirv_vertex_runtime_data, blend_constants);
+      if (gfx->blend.constants_by_shader) {
+         memcpy(cmdbuf->state.sysvals.gfx.blend_constants, cmdbuf->state.blend.constants,
+                sizeof(cmdbuf->state.blend.constants));
+         size = sizeof(cmdbuf->state.sysvals.gfx);
+      }
+      ID3D12GraphicsCommandList1_SetGraphicsRoot32BitConstants(cmdbuf->cmdlist, sysval_cbv_param_idx, size / 4,
+                                                               &cmdbuf->state.sysvals.gfx, 0);
    } else {
       ID3D12GraphicsCommandList1_SetComputeRoot32BitConstants(cmdbuf->cmdlist, sysval_cbv_param_idx,
                                                     sizeof(cmdbuf->state.sysvals.compute) / 4,
@@ -5660,8 +5666,10 @@ dzn_CmdBindPipeline(VkCommandBuffer commandBuffer,
    if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS) {
       const struct dzn_graphics_pipeline *gfx = (const struct dzn_graphics_pipeline *)pipeline;
 
-      /* Their order is the pipeline's */
+      /* Their order is the pipeline's, and whether its shader reads them */
       cmdbuf->state.dirty |= DZN_CMD_DIRTY_BLEND_CONSTANTS;
+      if (gfx->blend.constants_by_shader)
+         cmdbuf->state.bindpoint[pipelineBindPoint].dirty |= DZN_CMD_BINDPOINT_DIRTY_SYSVALS;
 
       if (!gfx->vp.dynamic) {
          memcpy(cmdbuf->state.viewports, gfx->vp.desc,
@@ -6746,6 +6754,7 @@ dzn_CmdSetBlendConstants(VkCommandBuffer commandBuffer,
    memcpy(cmdbuf->state.blend.constants, blendConstants,
           sizeof(cmdbuf->state.blend.constants));
    cmdbuf->state.dirty |= DZN_CMD_DIRTY_BLEND_CONSTANTS;
+   cmdbuf->state.bindpoint[VK_PIPELINE_BIND_POINT_GRAPHICS].dirty |= DZN_CMD_BINDPOINT_DIRTY_SYSVALS;
 }
 
 VKAPI_ATTR void VKAPI_CALL

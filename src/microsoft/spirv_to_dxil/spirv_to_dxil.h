@@ -131,6 +131,9 @@ struct dxil_spirv_vertex_runtime_data {
     * primitives when emulating triangle point fill mode. Slope-scaled
     * depth bias is currently unsupported. */
    float depth_bias;
+   /* The blend constants, for a fragment shader that hands them on as its
+    * second output. */
+   float blend_constants[4];
 };
 
 enum dxil_spirv_yz_flip_mode {
