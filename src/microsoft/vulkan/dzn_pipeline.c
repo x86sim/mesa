@@ -424,6 +424,7 @@ struct dzn_nir_options {
    bool force_sample_rate_shading;
    bool lower_view_index;
    bool lower_view_index_to_rt_layer;
+   bool keep_point_size;
    enum pipe_format *vi_conversions;
    const nir_shader_compiler_options *nir_opts;
 };
@@ -619,6 +620,7 @@ dzn_pipeline_get_nir_shader(struct dzn_device *device,
          dzn_device_f2f16_rounds_to_even(device),
       .lower_view_index = options->lower_view_index,
       .lower_view_index_to_rt_layer = options->lower_view_index_to_rt_layer,
+      .keep_point_size = options->keep_point_size,
       .shader_model_max = dzn_get_shader_model(pdev),
    };
 
@@ -1253,12 +1255,26 @@ dzn_graphics_pipeline_compile_shaders(struct dzn_device *device,
       active_stage_mask |= BITFIELD_BIT(stage);
    }
 
+   /* Points of one pixel are D3D12's own */
+   if (pipeline->use_gs_for_point_size) {
+      nir_shader_compiler_options nir_opts;
+      dxil_get_nir_compiler_options(&nir_opts, dzn_get_shader_model(pdev), 16 | 32 | 64, 16 | 32 | 64);
+      nir_shader *vs = NULL;
+      ret = vk_pipeline_shader_stage_to_nir(&device->vk, pipeline->base.flags, stages[MESA_SHADER_VERTEX].info,
+                                            dxil_spirv_nir_get_spirv_options(), &nir_opts, NULL, &vs);
+      if (ret != VK_SUCCESS)
+         return ret;
+      pipeline->use_gs_for_point_size = !dzn_nir_points_are_pixels(vs);
+      ralloc_free(vs);
+   }
+
    pipeline->use_gs_for_polygon_mode_point =
       info->pRasterizationState &&
       info->pRasterizationState->polygonMode == VK_POLYGON_MODE_POINT &&
-      !(active_stage_mask & (1 << MESA_SHADER_GEOMETRY));
+      !(active_stage_mask & (1 << MESA_SHADER_GEOMETRY)) &&
+      !pipeline->use_gs_for_point_size;
    const mesa_shader_stage depth_clip_stage = last_raster_stage;
-   if (pipeline->use_gs_for_polygon_mode_point)
+   if (pipeline->use_gs_for_polygon_mode_point || pipeline->use_gs_for_point_size)
       last_raster_stage = MESA_SHADER_GEOMETRY;
 
    const VkPipelineViewportDepthClipControlCreateInfoEXT *depth_clip = vp_info ?
@@ -1310,6 +1326,7 @@ dzn_graphics_pipeline_compile_shaders(struct dzn_device *device,
       _mesa_blake3_update(&pipeline_hash_ctx, &force_sample_rate_shading, sizeof(force_sample_rate_shading));
       _mesa_blake3_update(&pipeline_hash_ctx, &lower_view_index, sizeof(lower_view_index));
       _mesa_blake3_update(&pipeline_hash_ctx, &pipeline->use_gs_for_polygon_mode_point, sizeof(pipeline->use_gs_for_polygon_mode_point));
+      _mesa_blake3_update(&pipeline_hash_ctx, &pipeline->use_gs_for_point_size, sizeof(pipeline->use_gs_for_point_size));
       _mesa_blake3_update(&pipeline_hash_ctx, unorm_round, sizeof(*unorm_round));
 
       u_foreach_bit(stage, active_stage_mask) {
@@ -1352,8 +1369,10 @@ dzn_graphics_pipeline_compile_shaders(struct dzn_device *device,
             _mesa_blake3_update(&nir_hash_ctx, &lower_view_index, sizeof(lower_view_index));
             _mesa_blake3_update(&nir_hash_ctx, &force_sample_rate_shading, sizeof(force_sample_rate_shading));
          }
-         if (stage == MESA_SHADER_VERTEX)
+         if (stage == MESA_SHADER_VERTEX) {
             _mesa_blake3_update(&nir_hash_ctx, attribs_hash, sizeof(attribs_hash));
+            _mesa_blake3_update(&nir_hash_ctx, &pipeline->use_gs_for_point_size, sizeof(pipeline->use_gs_for_point_size));
+         }
          if (stage == depth_clip_stage)
             _mesa_blake3_update(&nir_hash_ctx, &depth_clip_negative_one_to_one, sizeof(depth_clip_negative_one_to_one));
          if (stage == last_raster_stage) {
@@ -1374,6 +1393,7 @@ dzn_graphics_pipeline_compile_shaders(struct dzn_device *device,
          .force_sample_rate_shading = stage == MESA_SHADER_FRAGMENT ? force_sample_rate_shading : false,
          .lower_view_index = lower_view_index,
          .lower_view_index_to_rt_layer = stage == last_raster_stage ? lower_view_index : false,
+         .keep_point_size = stage == MESA_SHADER_VERTEX && pipeline->use_gs_for_point_size,
          .vi_conversions = vi_conversions,
          .nir_opts = &nir_opts,
       };
@@ -1392,9 +1412,14 @@ dzn_graphics_pipeline_compile_shaders(struct dzn_device *device,
          pipeline->needs_draw_sysvals = metadata.needs_draw_sysvals;
    }
 
+   const bool fs_reads_primitive_id =
+      (active_stage_mask & BITFIELD_BIT(MESA_SHADER_FRAGMENT)) &&
+      (pipeline->templates.shaders[MESA_SHADER_FRAGMENT].nir->info.inputs_read & VARYING_BIT_PRIMITIVE_ID);
+
    if (pipeline->use_gs_for_polygon_mode_point) {
       /* TODO: Cache */
       struct dzn_nir_point_gs_info gs_info = {
+         .primitive_id = fs_reads_primitive_id,
          .cull_mode = info->pRasterizationState->cullMode,
          .front_ccw = info->pRasterizationState->frontFace == VK_FRONT_FACE_COUNTER_CLOCKWISE,
          .depth_bias = info->pRasterizationState->depthBiasEnable,
@@ -1427,6 +1452,8 @@ dzn_graphics_pipeline_compile_shaders(struct dzn_device *device,
       bool requires_runtime_data;
       NIR_PASS(_, pipeline->templates.shaders[MESA_SHADER_GEOMETRY].nir, dxil_spirv_nir_lower_yz_flip,
                  &conf, &requires_runtime_data);
+      /* For the flip and a dynamic depth bias, which read it */
+      dxil_spirv_nir_add_runtime_data(pipeline->templates.shaders[MESA_SHADER_GEOMETRY].nir, &conf);
 
       active_stage_mask |= (1 << MESA_SHADER_GEOMETRY);
       memcpy(stages[MESA_SHADER_GEOMETRY].spirv_hash, stages[depth_clip_stage].spirv_hash, BLAKE3_KEY_LEN);
@@ -1434,6 +1461,47 @@ dzn_graphics_pipeline_compile_shaders(struct dzn_device *device,
       if ((active_stage_mask & (1 << MESA_SHADER_FRAGMENT)) &&
           BITSET_TEST(pipeline->templates.shaders[MESA_SHADER_FRAGMENT].nir->info.system_values_read, SYSTEM_VALUE_FRONT_FACE))
          NIR_PASS(_, pipeline->templates.shaders[MESA_SHADER_FRAGMENT].nir, dxil_nir_forward_front_face);
+   }
+
+   if (pipeline->use_gs_for_point_size) {
+      struct dxil_spirv_runtime_conf conf = {
+         .runtime_data_cbv = {
+            .register_space = DZN_REGISTER_SPACE_SYSVALS,
+            .base_shader_register = 0,
+         },
+         .yz_flip = {
+            .mode = yz_flip_mode,
+            .y_mask = y_flip_mask,
+            .z_mask = z_flip_mask,
+         },
+      };
+      const struct dzn_nir_point_size_gs_info gs_info = {
+         .y_flip_dynamic = pipeline->vp.dynamic,
+         .primitive_id = fs_reads_primitive_id,
+         .y_flip = y_flip_mask & 1,
+         .runtime_data_cbv = {
+            .register_space = DZN_REGISTER_SPACE_SYSVALS,
+            .base_shader_register = 0,
+         },
+      };
+      nir_shader *gs = dzn_nir_point_size_gs(pipeline->templates.shaders[MESA_SHADER_VERTEX].nir, &gs_info);
+      pipeline->templates.shaders[MESA_SHADER_GEOMETRY].nir = gs;
+
+      bool requires_runtime_data;
+      NIR_PASS(_, gs, dxil_spirv_nir_lower_yz_flip, &conf, &requires_runtime_data);
+      dxil_spirv_nir_add_runtime_data(gs, &conf);
+
+      active_stage_mask |= BITFIELD_BIT(MESA_SHADER_GEOMETRY);
+      memcpy(stages[MESA_SHADER_GEOMETRY].spirv_hash, stages[MESA_SHADER_VERTEX].spirv_hash, BLAKE3_KEY_LEN);
+
+      /* What the geometry shader is made from, for the key of its DXIL */
+      blake3_hasher gs_hash_ctx;
+      _mesa_blake3_init(&gs_hash_ctx);
+      _mesa_blake3_update(&gs_hash_ctx, "point size", sizeof("point size"));
+      _mesa_blake3_update(&gs_hash_ctx, stages[MESA_SHADER_VERTEX].nir_hash, BLAKE3_KEY_LEN);
+      _mesa_blake3_update(&gs_hash_ctx, &conf.yz_flip, sizeof(conf.yz_flip));
+      _mesa_blake3_update(&gs_hash_ctx, &fs_reads_primitive_id, sizeof(fs_reads_primitive_id));
+      _mesa_blake3_final(&gs_hash_ctx, stages[MESA_SHADER_GEOMETRY].nir_hash);
    }
 
    if (active_stage_mask & BITFIELD_BIT(MESA_SHADER_FRAGMENT)) {
@@ -1462,6 +1530,18 @@ dzn_graphics_pipeline_compile_shaders(struct dzn_device *device,
                           prev_stage != MESA_SHADER_NONE ?
                           pipeline->templates.shaders[prev_stage].nir : NULL,
                           &conf, &metadata);
+
+      /* What the driver's own geometry shader only passed on for an output that just went is no input of it: the stage
+       * before links by its inputs, and the two must agree on their registers.
+       */
+      if (prev_stage == MESA_SHADER_GEOMETRY &&
+          (pipeline->use_gs_for_point_size || pipeline->use_gs_for_polygon_mode_point)) {
+         nir_shader *gs = pipeline->templates.shaders[prev_stage].nir;
+         NIR_PASS(_, gs, nir_opt_dce);
+         NIR_PASS(_, gs, nir_remove_dead_derefs);
+         NIR_PASS(_, gs, nir_remove_dead_variables, nir_var_shader_in, NULL);
+         nir_shader_gather_info(gs, nir_shader_get_entrypoint(gs));
+      }
 
       if (prev_stage != MESA_SHADER_NONE) {
          memcpy(stages[stage].link_hashes[0], stages[prev_stage].spirv_hash, BLAKE3_KEY_LEN);
@@ -1861,6 +1941,22 @@ translate_depth_bias(double depth_bias)
    return depth_bias;
 }
 
+/* Whether the pipeline draws points, which a geometry shader is to make quads of */
+static bool
+dzn_graphics_pipeline_draws_points(const struct dzn_graphics_pipeline *pipeline,
+                                   const VkGraphicsPipelineCreateInfo *in)
+{
+   if (!in->pInputAssemblyState || in->pInputAssemblyState->topology != VK_PRIMITIVE_TOPOLOGY_POINT_LIST ||
+       dzn_graphics_pipeline_static_discard(pipeline, in->pRasterizationState))
+      return false;
+
+   for (uint32_t i = 0; i < in->stageCount; i++) {
+      if (in->pStages[i].stage == VK_SHADER_STAGE_GEOMETRY_BIT)
+         return false;
+   }
+   return true;
+}
+
 static void
 dzn_graphics_pipeline_translate_rast(struct dzn_device *device,
                                      struct dzn_graphics_pipeline *pipeline,
@@ -1889,14 +1985,20 @@ dzn_graphics_pipeline_translate_rast(struct dzn_device *device,
       }
    }
 
+   /* The quads of points are neither culled nor drawn as their edges */
+   const D3D12_FILL_MODE fill = pipeline->use_gs_for_point_size ?
+      D3D12_FILL_MODE_SOLID : translate_polygon_mode(in_rast->polygonMode);
+   const D3D12_CULL_MODE cull = pipeline->use_gs_for_point_size ?
+      D3D12_CULL_MODE_NONE : translate_cull_mode(in_rast->cullMode);
+
    if (pdev->options19.NarrowQuadrilateralLinesSupported) {
       assert(pdev->options16.DynamicDepthBiasSupported);
       d3d12_gfx_pipeline_state_stream_new_desc(out, RASTERIZER2, D3D12_RASTERIZER_DESC2, desc);
       pipeline->templates.desc_offsets.rast =
          (uintptr_t)desc - (uintptr_t)out->pPipelineStateSubobjectStream;
       desc->DepthClipEnable = !in_rast->depthClampEnable;
-      desc->FillMode = translate_polygon_mode(in_rast->polygonMode);
-      desc->CullMode = translate_cull_mode(in_rast->cullMode);
+      desc->FillMode = fill;
+      desc->CullMode = cull;
       desc->FrontCounterClockwise =
          in_rast->frontFace == VK_FRONT_FACE_COUNTER_CLOCKWISE;
       if (in_rast->depthBiasEnable) {
@@ -1919,8 +2021,8 @@ dzn_graphics_pipeline_translate_rast(struct dzn_device *device,
       pipeline->templates.desc_offsets.rast =
          (uintptr_t)desc - (uintptr_t)out->pPipelineStateSubobjectStream;
       desc->DepthClipEnable = !in_rast->depthClampEnable;
-      desc->FillMode = translate_polygon_mode(in_rast->polygonMode);
-      desc->CullMode = translate_cull_mode(in_rast->cullMode);
+      desc->FillMode = fill;
+      desc->CullMode = cull;
       desc->FrontCounterClockwise =
          in_rast->frontFace == VK_FRONT_FACE_COUNTER_CLOCKWISE;
       if (in_rast->depthBiasEnable) {
@@ -2578,6 +2680,7 @@ dzn_graphics_pipeline_create(struct dzn_device *device,
    if (ret)
       goto out;
 
+   pipeline->use_gs_for_point_size = dzn_graphics_pipeline_draws_points(pipeline, pCreateInfo);
    dzn_graphics_pipeline_translate_rast(device, pipeline, stream_desc, pCreateInfo);
    dzn_graphics_pipeline_translate_ms(pipeline, stream_desc, pCreateInfo);
    dzn_graphics_pipeline_translate_zsa(device, pipeline, stream_desc, pCreateInfo);
@@ -2922,7 +3025,7 @@ update_eds_state(struct dzn_physical_device *pdev,
    D3D12_RASTERIZER_DESC *rast = dzn_graphics_pipeline_get_desc(pipeline, stream_buf, rast);
    if (rast) {
       /* FillMode, CullMode and FrontCounterClockwise lead all three descriptions. */
-      rast->CullMode = translate_cull_mode(cull);
+      rast->CullMode = pipeline->use_gs_for_point_size ? D3D12_CULL_MODE_NONE : translate_cull_mode(cull);
       rast->FrontCounterClockwise = ccw;
       if ((m & DZN_DYN_DEPTH_BIAS_ENABLE) && !bias)
          set_rast_depth_bias(pdev, rast, 0.0f, 0.0f, 0.0f);

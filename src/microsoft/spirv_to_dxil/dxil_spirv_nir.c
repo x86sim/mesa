@@ -244,6 +244,14 @@ add_runtime_data_var(nir_shader *nir, unsigned desc_set, unsigned binding)
    return var;
 }
 
+void
+dxil_spirv_nir_add_runtime_data(nir_shader *shader,
+                                const struct dxil_spirv_runtime_conf *rt_conf)
+{
+   add_runtime_data_var(shader, rt_conf->runtime_data_cbv.register_space,
+                        rt_conf->runtime_data_cbv.base_shader_register);
+}
+
 static bool
 lower_shader_system_values(struct nir_builder *builder, nir_instr *instr,
                            void *cb_data)
@@ -822,7 +830,8 @@ dxil_spirv_nir_link(nir_shader *nir, nir_shader *prev_stage_nir,
       if (nir->info.stage == MESA_SHADER_FRAGMENT) {
          nir->info.clip_distance_array_size = prev_stage_nir->info.clip_distance_array_size;
 
-         if (nir->info.inputs_read & VARYING_BIT_PNTC) {
+         /* A geometry shader that draws points as quads writes the coordinate itself. */
+         if ((nir->info.inputs_read & VARYING_BIT_PNTC) && !(prev_stage_nir->info.outputs_written & VARYING_BIT_PNTC)) {
             NIR_PASS(_, prev_stage_nir, dxil_spirv_write_pntc, conf);
             NIR_PASS(_, nir, dxil_spirv_compute_pntc);
             metadata->requires_runtime_data = true;
@@ -1073,7 +1082,8 @@ dxil_spirv_nir_passes(nir_shader *nir,
       NIR_PASS(_, nir, nir_opt_access, &opt_access_options);
    }
 
-   NIR_PASS(_, nir, dxil_spirv_nir_discard_point_size_var);
+   if (!conf->keep_point_size)
+      NIR_PASS(_, nir, dxil_spirv_nir_discard_point_size_var);
 
    NIR_PASS(_, nir, nir_remove_dead_variables,
               nir_var_shader_in | nir_var_shader_out |

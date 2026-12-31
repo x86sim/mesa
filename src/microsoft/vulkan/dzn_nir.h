@@ -148,6 +148,8 @@ nir_shader *
 dzn_nir_clear_fs(enum glsl_base_type out_type);
 
 struct dzn_nir_point_gs_info {
+   /* As dzn_nir_point_size_gs_info's */
+   bool primitive_id;
    unsigned cull_mode;
    bool front_ccw;
    bool depth_bias;
@@ -163,6 +165,28 @@ struct dzn_nir_point_gs_info {
       uint32_t base_shader_register;
    } runtime_data_cbv;
 };
+
+/* The largest VkPhysicalDeviceLimits::pointSizeRange takes: a quad's side in pixels. */
+#define DZN_MAX_POINT_SIZE 1024.0f
+
+struct dzn_nir_point_size_gs_info {
+   /* Whether the viewport's height flips y: known, or read from the runtime data. */
+   bool y_flip_dynamic;
+   bool y_flip;
+   /* Whether the fragment shader reads gl_PrimitiveID, which D3D12 then takes from the geometry shader */
+   bool primitive_id;
+   struct {
+      uint32_t register_space;
+      uint32_t base_shader_register;
+   } runtime_data_cbv;
+};
+/* Whether every point the vertex shader (as SPIR-V gives it) makes is one pixel wide, as D3D12 draws them */
+bool
+dzn_nir_points_are_pixels(nir_shader *vs);
+
+nir_shader *
+dzn_nir_point_size_gs(const nir_shader *vs, const struct dzn_nir_point_size_gs_info *info);
+
 nir_shader *
 dzn_nir_polygon_point_mode_gs(const nir_shader *vs, struct dzn_nir_point_gs_info *info);
 

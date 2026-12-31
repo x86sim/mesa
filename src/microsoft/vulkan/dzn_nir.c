@@ -952,6 +952,17 @@ copy_vars(nir_builder *b, nir_deref_instr *dst, nir_deref_instr *src)
    }
 }
 
+/* The output a geometry shader of the driver's own hands gl_PrimitiveID on by; to be written for every vertex */
+static nir_variable *
+create_primitive_id_output(nir_shader *gs)
+{
+   nir_variable *var = nir_variable_create(gs, nir_var_shader_out, glsl_uint_type(), "gl_PrimitiveID");
+   var->data.location = VARYING_SLOT_PRIMITIVE_ID;
+   var->data.interpolation = INTERP_MODE_FLAT;
+   gs->info.outputs_written |= VARYING_BIT_PRIMITIVE_ID;
+   return var;
+}
+
 static nir_def *
 load_dynamic_depth_bias(nir_builder *b, struct dzn_nir_point_gs_info *info)
 {
@@ -1032,6 +1043,8 @@ dzn_nir_polygon_point_mode_gs(const nir_shader *previous_shader, struct dzn_nir_
    front_facing_var->data.location = VARYING_SLOT_VAR12;
    front_facing_var->data.driver_location = num_vars;
    front_facing_var->data.interpolation = INTERP_MODE_FLAT;
+
+   nir_variable *primitive_id_var = info->primitive_id ? create_primitive_id_output(nir) : NULL;
 
    nir_def *depth_bias_scale = NULL;
    if (info->depth_bias) {
@@ -1119,6 +1132,8 @@ dzn_nir_polygon_point_mode_gs(const nir_shader *previous_shader, struct dzn_nir_
       }
    }
    nir_store_var(b, front_facing_var, front_facing, 0x1);
+   if (primitive_id_var)
+      nir_store_var(b, primitive_id_var, nir_load_primitive_id(b), 0x1);
    nir_emit_vertex(b, 0);
 
    /**
@@ -1134,4 +1149,137 @@ dzn_nir_polygon_point_mode_gs(const nir_shader *previous_shader, struct dzn_nir_
 
    NIR_PASS(_, nir, nir_lower_var_copies);
    return b->shader;
+}
+
+static nir_def *
+load_runtime_data(nir_builder *b, const struct dzn_nir_point_size_gs_info *info,
+                  unsigned offset, unsigned comps)
+{
+   nir_address_format ubo_format = nir_address_format_32bit_index_offset;
+
+   nir_def *index = nir_vulkan_resource_index(
+      b, nir_address_format_num_components(ubo_format),
+      nir_address_format_bit_size(ubo_format),
+      nir_imm_int(b, 0),
+      .desc_set = info->runtime_data_cbv.register_space,
+      .binding = info->runtime_data_cbv.base_shader_register,
+      .desc_type = nir_descriptor_type_uniform_buffer);
+   nir_def *load_desc = nir_load_vulkan_descriptor(
+      b, nir_address_format_num_components(ubo_format),
+      nir_address_format_bit_size(ubo_format),
+      index, .desc_type = nir_descriptor_type_uniform_buffer);
+
+   return nir_load_ubo(b, comps, 32, nir_channel(b, load_desc, 0), nir_imm_int(b, offset),
+                       .align_mul = 256, .align_offset = offset);
+}
+
+bool
+dzn_nir_points_are_pixels(nir_shader *vs)
+{
+   nir_foreach_function_impl(impl, vs) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_store_deref && intr->intrinsic != nir_intrinsic_copy_deref)
+               continue;
+            nir_variable *var = nir_intrinsic_get_var(intr, 0);
+            if (!var || var->data.mode != nir_var_shader_out || var->data.location != VARYING_SLOT_PSIZ)
+               continue;
+            if (intr->intrinsic == nir_intrinsic_copy_deref || !nir_src_is_const(intr->src[1]) ||
+                nir_src_as_float(intr->src[1]) != 1.0)
+               return false;
+         }
+      }
+   }
+   return true;
+}
+
+/* D3D12 draws every point one pixel wide. This geometry shader draws each as the square Vulkan gives it: a quad of
+ * the vertex shader's point size around its position, with gl_PointCoord over it.
+ */
+nir_shader *
+dzn_nir_point_size_gs(const nir_shader *vs, const struct dzn_nir_point_size_gs_info *info)
+{
+   nir_builder builder =
+      nir_builder_init_simple_shader(MESA_SHADER_GEOMETRY, dxil_get_base_nir_compiler_options(), "point_size_gs");
+   nir_builder *b = &builder;
+   nir_shader *nir = b->shader;
+   nir_variable *in[VARYING_SLOT_MAX], *out[VARYING_SLOT_MAX];
+   nir_def *pos = NULL, *size = nir_imm_float(b, 1.0f);
+   nir_variable *pos_out = NULL;
+   unsigned num_vars = 0;
+
+   nir->info.inputs_read = vs->info.outputs_written;
+   nir->info.outputs_written = (vs->info.outputs_written & ~VARYING_BIT_PSIZ) | VARYING_BIT_PNTC;
+   nir->info.gs.input_primitive = MESA_PRIM_POINTS;
+   nir->info.gs.output_primitive = MESA_PRIM_TRIANGLE_STRIP;
+   nir->info.gs.vertices_in = 1;
+   nir->info.gs.vertices_out = 4;
+   nir->info.gs.invocations = 1;
+   nir->info.gs.active_stream_mask = 1;
+
+   nir_foreach_shader_out_variable(var, vs) {
+      nir_variable *input =
+         nir_variable_create(nir, nir_var_shader_in, glsl_array_type(var->type, 1, 0), var->name);
+      input->data = var->data;
+      input->data.mode = nir_var_shader_in;
+
+      nir_deref_instr *value = nir_build_deref_array_imm(b, nir_build_deref_var(b, input), 0);
+      if (var->data.location == VARYING_SLOT_PSIZ) {
+         /* A NaN draws the smallest point */
+         size = nir_fmin(b, nir_fmax(b, nir_load_deref(b, value), size), nir_imm_float(b, DZN_MAX_POINT_SIZE));
+         continue;
+      }
+
+      nir_variable *output = nir_variable_create(nir, nir_var_shader_out, var->type, var->name);
+      output->data = var->data;
+      if (var->data.location == VARYING_SLOT_POS) {
+         pos = nir_load_deref(b, value);
+         pos_out = output;
+         continue;
+      }
+      in[num_vars] = input;
+      out[num_vars++] = output;
+   }
+   if (!pos)
+      return nir;
+
+   nir_variable *pntc = nir_variable_create(nir, nir_var_shader_out, glsl_vec4_type(), "gl_PointCoord");
+   pntc->data.location = VARYING_SLOT_PNTC;
+   nir_variable *primitive_id = info->primitive_id ? create_primitive_id_output(nir) : NULL;
+
+   /* Half a side in normalized device coordinates, which are two units for the viewport's extent */
+   nir_def *viewport = load_runtime_data(b, info, offsetof(struct dxil_spirv_vertex_runtime_data, viewport_width), 2);
+   nir_def *half_side = nir_fmul(b, nir_fdiv(b, nir_replicate(b, size, 2), nir_fabs(b, viewport)),
+                                 nir_replicate(b, nir_channel(b, pos, 3), 2));
+
+   /* gl_PointCoord's y grows down the framebuffer: along the position's y where that is flipped on its way */
+   nir_def *flip = info->y_flip_dynamic ?
+      nir_test_mask(b, load_runtime_data(b, info, offsetof(struct dxil_spirv_vertex_runtime_data, yz_flip_mask), 1), 1) :
+      nir_imm_bool(b, info->y_flip);
+
+   for (unsigned corner = 0; corner < 4; corner++) {
+      const float right = corner >> 1, up = corner & 1;
+
+      for (unsigned i = 0; i < num_vars; i++)
+         copy_vars(b, nir_build_deref_var(b, out[i]), nir_build_deref_array_imm(b, nir_build_deref_var(b, in[i]), 0));
+
+      nir_def *xy = nir_fadd(b, nir_trim_vector(b, pos, 2),
+                             nir_fmul(b, half_side, nir_imm_vec2(b, 2 * right - 1, 2 * up - 1)));
+      nir_store_var(b, pos_out, nir_vec4(b, nir_channel(b, xy, 0), nir_channel(b, xy, 1),
+                                         nir_channel(b, pos, 2), nir_channel(b, pos, 3)), 0xf);
+      nir_store_var(b, pntc, nir_vec4(b, nir_imm_float(b, right),
+                                      nir_bcsel(b, flip, nir_imm_float(b, up), nir_imm_float(b, 1 - up)),
+                                      nir_imm_float(b, 0), nir_imm_float(b, 1)), 0xf);
+      if (primitive_id)
+         nir_store_var(b, primitive_id, nir_load_primitive_id(b), 0x1);
+      nir_emit_vertex(b, 0);
+   }
+   nir_end_primitive(b, 0);
+
+   nir_validate_shader(nir, "in dzn_nir_point_size_gs");
+   NIR_PASS(_, nir, nir_lower_var_copies);
+   return nir;
 }
