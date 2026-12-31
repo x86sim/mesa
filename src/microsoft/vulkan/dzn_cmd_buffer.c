@@ -4253,7 +4253,8 @@ dzn_cmd_buffer_prepare_draw(struct dzn_cmd_buffer *cmdbuf, bool indexed)
 
    /* Reset the dirty states */
    cmdbuf->state.bindpoint[VK_PIPELINE_BIND_POINT_GRAPHICS].dirty &= DZN_CMD_BINDPOINT_DIRTY_HEAPS;
-   cmdbuf->state.dirty = 0;
+   /* A draw without indices leaves the index buffer to be set for the next one with them */
+   cmdbuf->state.dirty &= indexed ? 0 : DZN_CMD_DIRTY_IB;
    return VK_SUCCESS;
 }
 
