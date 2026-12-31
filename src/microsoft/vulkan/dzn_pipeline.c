@@ -1389,9 +1389,14 @@ dzn_graphics_pipeline_compile_shaders(struct dzn_device *device,
          pipeline->needs_draw_sysvals = metadata.needs_draw_sysvals;
    }
 
+   const bool fs_reads_primitive_id =
+      (active_stage_mask & BITFIELD_BIT(MESA_SHADER_FRAGMENT)) &&
+      (pipeline->templates.shaders[MESA_SHADER_FRAGMENT].nir->info.inputs_read & VARYING_BIT_PRIMITIVE_ID);
+
    if (pipeline->use_gs_for_polygon_mode_point) {
       /* TODO: Cache; handle TES */
       struct dzn_nir_point_gs_info gs_info = {
+         .primitive_id = fs_reads_primitive_id,
          .cull_mode = info->pRasterizationState->cullMode,
          .front_ccw = info->pRasterizationState->frontFace == VK_FRONT_FACE_COUNTER_CLOCKWISE,
          .depth_bias = info->pRasterizationState->depthBiasEnable,
@@ -1449,6 +1454,7 @@ dzn_graphics_pipeline_compile_shaders(struct dzn_device *device,
       };
       const struct dzn_nir_point_size_gs_info gs_info = {
          .y_flip_dynamic = pipeline->vp.dynamic,
+         .primitive_id = fs_reads_primitive_id,
          .y_flip = y_flip_mask & 1,
          .runtime_data_cbv = {
             .register_space = DZN_REGISTER_SPACE_SYSVALS,
@@ -1471,6 +1477,7 @@ dzn_graphics_pipeline_compile_shaders(struct dzn_device *device,
       _mesa_blake3_update(&gs_hash_ctx, "point size", sizeof("point size"));
       _mesa_blake3_update(&gs_hash_ctx, stages[MESA_SHADER_VERTEX].nir_hash, BLAKE3_KEY_LEN);
       _mesa_blake3_update(&gs_hash_ctx, &conf.yz_flip, sizeof(conf.yz_flip));
+      _mesa_blake3_update(&gs_hash_ctx, &fs_reads_primitive_id, sizeof(fs_reads_primitive_id));
       _mesa_blake3_final(&gs_hash_ctx, stages[MESA_SHADER_GEOMETRY].nir_hash);
    }
 

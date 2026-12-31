@@ -948,6 +948,17 @@ copy_vars(nir_builder *b, nir_deref_instr *dst, nir_deref_instr *src)
    }
 }
 
+/* The output a geometry shader of the driver's own hands gl_PrimitiveID on by; to be written for every vertex */
+static nir_variable *
+create_primitive_id_output(nir_shader *gs)
+{
+   nir_variable *var = nir_variable_create(gs, nir_var_shader_out, glsl_uint_type(), "gl_PrimitiveID");
+   var->data.location = VARYING_SLOT_PRIMITIVE_ID;
+   var->data.interpolation = INTERP_MODE_FLAT;
+   gs->info.outputs_written |= VARYING_BIT_PRIMITIVE_ID;
+   return var;
+}
+
 static nir_def *
 load_dynamic_depth_bias(nir_builder *b, struct dzn_nir_point_gs_info *info)
 {
@@ -1028,6 +1039,8 @@ dzn_nir_polygon_point_mode_gs(const nir_shader *previous_shader, struct dzn_nir_
    front_facing_var->data.location = VARYING_SLOT_VAR12;
    front_facing_var->data.driver_location = num_vars;
    front_facing_var->data.interpolation = INTERP_MODE_FLAT;
+
+   nir_variable *primitive_id_var = info->primitive_id ? create_primitive_id_output(nir) : NULL;
 
    nir_def *depth_bias_scale = NULL;
    if (info->depth_bias) {
@@ -1115,6 +1128,8 @@ dzn_nir_polygon_point_mode_gs(const nir_shader *previous_shader, struct dzn_nir_
       }
    }
    nir_store_var(b, front_facing_var, front_facing, 0x1);
+   if (primitive_id_var)
+      nir_store_var(b, primitive_id_var, nir_load_primitive_id(b), 0x1);
    nir_emit_vertex(b, 0);
 
    /**
@@ -1229,6 +1244,7 @@ dzn_nir_point_size_gs(const nir_shader *vs, const struct dzn_nir_point_size_gs_i
 
    nir_variable *pntc = nir_variable_create(nir, nir_var_shader_out, glsl_vec4_type(), "gl_PointCoord");
    pntc->data.location = VARYING_SLOT_PNTC;
+   nir_variable *primitive_id = info->primitive_id ? create_primitive_id_output(nir) : NULL;
 
    /* Half a side in normalized device coordinates, which are two units for the viewport's extent */
    nir_def *viewport = load_runtime_data(b, info, offsetof(struct dxil_spirv_vertex_runtime_data, viewport_width), 2);
@@ -1253,6 +1269,8 @@ dzn_nir_point_size_gs(const nir_shader *vs, const struct dzn_nir_point_size_gs_i
       nir_store_var(b, pntc, nir_vec4(b, nir_imm_float(b, right),
                                       nir_bcsel(b, flip, nir_imm_float(b, up), nir_imm_float(b, 1 - up)),
                                       nir_imm_float(b, 0), nir_imm_float(b, 1)), 0xf);
+      if (primitive_id)
+         nir_store_var(b, primitive_id, nir_load_primitive_id(b), 0x1);
       nir_emit_vertex(b, 0);
    }
    nir_end_primitive(b, 0);
