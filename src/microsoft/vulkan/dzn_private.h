@@ -1135,6 +1135,8 @@ struct dzn_graphics_pipeline {
       bool dynamic_constants;
       /* The blended attachments' images exchange red and blue: their blend constants too */
       bool exchange_red_blue;
+      /* The fragment shader's second output holds the constants (dzn_blend_constants_by_shader()) */
+      bool constants_by_shader;
       float constants[4];
    } blend;
 

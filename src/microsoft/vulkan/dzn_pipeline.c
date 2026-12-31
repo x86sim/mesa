@@ -441,7 +441,118 @@ struct dzn_unorm_round {
    float max[MAX_RTS][4];
    /* The attachments whose images exchange red and blue (dzn_format_exchanges_red_blue()), rounded or not */
    uint32_t exchanged;
+   /* The blend constants are the second output (dzn_blend_constants_by_shader()) */
+   uint32_t blend_constants;
 };
+
+static bool
+is_blend_constant(VkBlendFactor factor)
+{
+   return factor >= VK_BLEND_FACTOR_CONSTANT_COLOR && factor <= VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
+}
+
+static bool
+is_second_source(VkBlendFactor factor)
+{
+   return factor >= VK_BLEND_FACTOR_SRC1_COLOR && factor <= VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA;
+}
+
+/* Intel's driver under WSL (32.0.101.8991) reads the 16 bytes of OMSetBlendFactor() three bytes too late, in a plain
+ * D3D12 program too: 0.2, 0.4, 0.6, 0.8 blend as -1e8, 0, 1e8, 0. Where the pipeline can blend with a second output of
+ * its fragment shader, which D3D12 allows with a single render target, that output is the constants.
+ */
+static bool
+dzn_blend_constants_by_shader(const struct dzn_physical_device *pdev,
+                              const VkGraphicsPipelineCreateInfo *info,
+                              const VkFormat *color_fmts, uint32_t color_count)
+{
+#ifdef _WIN32
+   return false;
+#endif
+   const VkPipelineColorBlendStateCreateInfo *blend = info->pColorBlendState;
+   if (pdev->desc.vendor_id != 0x8086 || blend->logicOpEnable ||
+       !blend->attachmentCount || !blend->pAttachments[0].blendEnable)
+      return false;
+
+   bool has_fs = false;
+   for (uint32_t i = 0; i < info->stageCount; i++)
+      has_fs |= info->pStages[i].stage == VK_SHADER_STAGE_FRAGMENT_BIT;
+   if (!has_fs)
+      return false;
+
+   for (uint32_t rt = 0; rt < color_count; rt++) {
+      if ((color_fmts[rt] != VK_FORMAT_UNDEFINED) != (rt == 0))
+         return false;
+   }
+
+   const VkPipelineColorBlendAttachmentState *a = &blend->pAttachments[0];
+   const VkBlendFactor factors[] = {
+      a->srcColorBlendFactor, a->dstColorBlendFactor, a->srcAlphaBlendFactor, a->dstAlphaBlendFactor,
+   };
+   bool constant = false;
+   for (uint32_t i = 0; i < ARRAY_SIZE(factors); i++) {
+      if (is_second_source(factors[i]))
+         return false;
+      constant |= is_blend_constant(factors[i]);
+   }
+   return constant;
+}
+
+static VkBlendFactor
+blend_constant_to_second_source(VkBlendFactor factor)
+{
+   switch (factor) {
+   case VK_BLEND_FACTOR_CONSTANT_COLOR: return VK_BLEND_FACTOR_SRC1_COLOR;
+   case VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR: return VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR;
+   case VK_BLEND_FACTOR_CONSTANT_ALPHA: return VK_BLEND_FACTOR_SRC1_ALPHA;
+   case VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA: return VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA;
+   default: return factor;
+   }
+}
+
+/* Makes the blend constants the second output for render target 0 */
+static void
+dzn_nir_output_blend_constants(nir_shader *fs)
+{
+   /* What the shader writes for no render target, or as a second output that nothing blends with, would take its place */
+   nir_foreach_shader_out_variable_safe(var, fs) {
+      if (var->data.location > FRAG_RESULT_DATA0 ||
+          (var->data.location == FRAG_RESULT_DATA0 && var->data.index > 0))
+         var->data.mode = nir_var_shader_temp;
+   }
+   NIR_PASS(_, fs, nir_fixup_deref_modes);
+   NIR_PASS(_, fs, nir_lower_global_vars_to_local);
+
+   const struct dxil_spirv_runtime_conf conf = {
+      .runtime_data_cbv = {
+         .register_space = DZN_REGISTER_SPACE_SYSVALS,
+         .base_shader_register = 0,
+      },
+   };
+   const nir_binding binding = {
+      .desc_set = conf.runtime_data_cbv.register_space,
+      .binding = conf.runtime_data_cbv.base_shader_register,
+      .success = true,
+   };
+   if (!nir_get_binding_variable(fs, binding))
+      dxil_spirv_nir_add_runtime_data(fs, &conf);
+
+   nir_builder b = nir_builder_at(nir_before_impl(nir_shader_get_entrypoint(fs)));
+   nir_def *index = nir_vulkan_resource_index(&b, 2, 32, nir_imm_int(&b, 0),
+                                              .desc_set = binding.desc_set, .binding = binding.binding,
+                                              .desc_type = nir_descriptor_type_uniform_buffer);
+   nir_def *desc = nir_load_vulkan_descriptor(&b, 2, 32, index, .desc_type = nir_descriptor_type_uniform_buffer);
+   const unsigned offset = offsetof(struct dxil_spirv_vertex_runtime_data, blend_constants);
+   nir_def *constants = nir_load_ubo(&b, 4, 32, nir_channel(&b, desc, 0), nir_imm_int(&b, offset),
+                                     .align_mul = 16, .align_offset = offset % 16, .range_base = offset, .range = 16);
+
+   nir_variable *out = nir_variable_create(fs, nir_var_shader_out, glsl_vec4_type(), "blend_constants");
+   out->data.location = FRAG_RESULT_DATA0;
+   out->data.index = 1;
+   nir_store_var(&b, out, constants, 0xf);
+   dxil_reassign_driver_locations(fs, nir_var_shader_out, 0, NULL);
+   nir_shader_gather_info(fs, nir_shader_get_entrypoint(fs));
+}
 
 static bool
 dzn_unorm_round_init(struct dzn_unorm_round *r,
@@ -1505,6 +1616,8 @@ dzn_graphics_pipeline_compile_shaders(struct dzn_device *device,
    }
 
    if (active_stage_mask & BITFIELD_BIT(MESA_SHADER_FRAGMENT)) {
+      if (unorm_round->blend_constants)
+         dzn_nir_output_blend_constants(pipeline->templates.shaders[MESA_SHADER_FRAGMENT].nir);
       NIR_PASS(_, pipeline->templates.shaders[MESA_SHADER_FRAGMENT].nir, nir_shader_intrinsics_pass,
                dzn_nir_round_unorm_output, nir_metadata_control_flow, (void *)unorm_round);
    }
@@ -2385,6 +2498,10 @@ dzn_graphics_pipeline_translate_blend(struct dzn_graphics_pipeline *pipeline,
       container_of(device->vk.physical, struct dzn_physical_device, vk);
    bool support_alpha_blend_factor = pdev->options13.AlphaBlendFactorSupported;
 
+   /* Culled both ways, the pipeline has no fragment shader (dzn_graphics_pipeline_compile_shaders()) */
+   pipeline->blend.constants_by_shader = !dzn_graphics_pipeline_static_cull_all(pipeline, in_rast) &&
+                                         dzn_blend_constants_by_shader(pdev, in, vk_fmts, rt_count);
+
    d3d12_gfx_pipeline_state_stream_new_desc(out, BLEND, D3D12_BLEND_DESC, desc);
    D3D12_LOGIC_OP logicop =
       in_blend->logicOpEnable ?
@@ -2394,6 +2511,14 @@ dzn_graphics_pipeline_translate_blend(struct dzn_graphics_pipeline *pipeline,
           sizeof(pipeline->blend.constants));
 
    for (uint32_t i = 0; i < in_blend->attachmentCount; i++) {
+      VkPipelineColorBlendAttachmentState factors = in_blend->pAttachments[i];
+      if (pipeline->blend.constants_by_shader) {
+         factors.srcColorBlendFactor = blend_constant_to_second_source(factors.srcColorBlendFactor);
+         factors.dstColorBlendFactor = blend_constant_to_second_source(factors.dstColorBlendFactor);
+         factors.srcAlphaBlendFactor = blend_constant_to_second_source(factors.srcAlphaBlendFactor);
+         factors.dstAlphaBlendFactor = blend_constant_to_second_source(factors.dstAlphaBlendFactor);
+      }
+
       bool is_r9g9b9e5 =
          i < rt_count && rt_fmts[i] == DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
       bool r9g9b9e5_disable_write =
@@ -2432,15 +2557,15 @@ dzn_graphics_pipeline_translate_blend(struct dzn_graphics_pipeline *pipeline,
          desc->RenderTarget[i].LogicOp = logicop;
       } else {
          desc->RenderTarget[i].SrcBlend =
-            translate_blend_factor(in_blend->pAttachments[i].srcColorBlendFactor, false, support_alpha_blend_factor);
+            translate_blend_factor(factors.srcColorBlendFactor, false, support_alpha_blend_factor);
          desc->RenderTarget[i].DestBlend =
-            translate_blend_factor(in_blend->pAttachments[i].dstColorBlendFactor, false, support_alpha_blend_factor);
+            translate_blend_factor(factors.dstColorBlendFactor, false, support_alpha_blend_factor);
          desc->RenderTarget[i].BlendOp =
             translate_blend_op(in_blend->pAttachments[i].colorBlendOp);
          desc->RenderTarget[i].SrcBlendAlpha =
-            translate_blend_factor(in_blend->pAttachments[i].srcAlphaBlendFactor, true, support_alpha_blend_factor);
+            translate_blend_factor(factors.srcAlphaBlendFactor, true, support_alpha_blend_factor);
          desc->RenderTarget[i].DestBlendAlpha =
-            translate_blend_factor(in_blend->pAttachments[i].dstAlphaBlendFactor, true, support_alpha_blend_factor);
+            translate_blend_factor(factors.dstAlphaBlendFactor, true, support_alpha_blend_factor);
          desc->RenderTarget[i].BlendOpAlpha =
             translate_blend_op(in_blend->pAttachments[i].alphaBlendOp);
       }
@@ -2770,6 +2895,7 @@ dzn_graphics_pipeline_create(struct dzn_device *device,
 
    struct dzn_unorm_round unorm_round;
    dzn_unorm_round_init(&unorm_round, pCreateInfo, color_fmts, color_count);
+   unorm_round.blend_constants = pipeline->blend.constants_by_shader;
    ret = dzn_graphics_pipeline_compile_shaders(device, pipeline, pcache,
                                                layout, stream_desc,
                                                attribs, vi_conversions,
