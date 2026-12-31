@@ -28,6 +28,7 @@
 #include "vk_debug_report.h"
 #include "vk_util.h"
 
+#include "c11/threads.h"
 #include "util/macros.h"
 #include "util/os_time.h"
 
@@ -78,6 +79,12 @@ dzn_sync_signal(struct vk_device *device,
    if (FAILED(ID3D12Fence_Signal(dsync->fence, value)))
       return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
 
+   /* The value can be read some microseconds later: whoever reads or waits for it after this has to find it. (That of a
+    * removed device is UINT64_MAX.)
+    */
+   while (ID3D12Fence_GetCompletedValue(dsync->fence) < value)
+      thrd_yield();
+
    return VK_SUCCESS;
 }
 
@@ -124,18 +131,39 @@ dzn_sync_wait(struct vk_device *device,
    struct dzn_device *ddev = container_of(device, struct dzn_device, vk);
    HANDLE event;
 
-   VkResult result = vk_async_event_create(&event);
-   if (result != VK_SUCCESS)
-      return vk_error(device, result);
-
    STACK_ARRAY(ID3D12Fence *, fences, wait_count);
    STACK_ARRAY(uint64_t, values, wait_count);
+   uint32_t reached = 0;
 
    for (uint32_t i = 0; i < wait_count; i++) {
       struct dzn_sync *sync = container_of(waits[i].sync, struct dzn_sync, vk);
 
       fences[i] = sync->fence;
       values[i] = (sync->vk.flags & VK_SYNC_IS_TIMELINE) ? waits[i].wait_value : 1;
+      reached += ID3D12Fence_GetCompletedValue(fences[i]) >= values[i];
+   }
+
+   /* An event only for what is still to come. Each is a round trip to the host under WSL, and its kernel's driver
+    * (dxgkrnl) puts the eventfd's reference twice if the process is killed while it registers an event that the
+    * host has signaled already, which has ended in a kernel panic (dxgkio_wait_sync_object_cpu()'s cleanup).
+    */
+   VkResult result = VK_SUCCESS;
+   bool done = (wait_flags & VK_SYNC_WAIT_ANY) ? reached > 0 : reached == wait_count;
+   if (!done && os_time_get_nano() >= abs_timeout_ns) {
+      done = true;
+      result = VK_TIMEOUT;
+   }
+   if (!done) {
+      result = vk_async_event_create(&event);
+      if (result != VK_SUCCESS) {
+         done = true;
+         result = vk_error(device, result);
+      }
+   }
+   if (done) {
+      STACK_ARRAY_FINISH(fences);
+      STACK_ARRAY_FINISH(values);
+      return result;
    }
 
    D3D12_MULTIPLE_FENCE_WAIT_FLAGS flags =
