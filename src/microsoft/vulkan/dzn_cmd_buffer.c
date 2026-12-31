@@ -1717,13 +1717,17 @@ dzn_CmdPipelineBarrier2_enhanced(VkCommandBuffer commandBuffer,
     * those for an enhanced global barrier: texels written to a texture land after what a later
     * dispatch wrote to a buffer over them. The enhanced API has no barrier for memory whose
     * resources aren't known, so use the legacy one, as dzn_CmdPipelineBarrier2 does.
+    *
+    * Inside a rendering only shader writes need it: Vulkan lets draws there reach an attachment's
+    * memory through the attachment's own image alone, and an app that reads back what it draws may
+    * put a barrier between every two triangles.
     */
-   const D3D12_BARRIER_ACCESS writes =
-      D3D12_BARRIER_ACCESS_UNORDERED_ACCESS |
-      D3D12_BARRIER_ACCESS_RENDER_TARGET |
-      D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE |
-      D3D12_BARRIER_ACCESS_COPY_DEST |
-      D3D12_BARRIER_ACCESS_RESOLVE_DEST;
+   D3D12_BARRIER_ACCESS writes = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+   if (!cmdbuf->state.render.active)
+      writes |= D3D12_BARRIER_ACCESS_RENDER_TARGET |
+                D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE |
+                D3D12_BARRIER_ACCESS_COPY_DEST |
+                D3D12_BARRIER_ACCESS_RESOLVE_DEST;
    for (uint32_t i = 0; i < info->memoryBarrierCount; ++i) {
       if (global_barriers[i].AccessBefore & writes) {
          const D3D12_RESOURCE_BARRIER aliasing = {
@@ -5465,6 +5469,7 @@ dzn_CmdBeginRendering(VkCommandBuffer commandBuffer,
       cmdbuf->state.render.area = new_render_area;
    }
 
+   cmdbuf->state.render.active = true;
    cmdbuf->state.render.flags = pRenderingInfo->flags;
    cmdbuf->state.render.layer_count = pRenderingInfo->layerCount;
    cmdbuf->state.render.view_mask = pRenderingInfo->viewMask;
