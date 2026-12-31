@@ -759,6 +759,12 @@ dzn_pipeline_compile_shader(struct dzn_device *device,
       .shader_model_max = dzn_get_shader_model(pdev),
       .input_clip_size = input_clip_size,
       .advanced_texture_ops = pdev->options14.AdvancedTextureOpsSupported,
+      /* Intel's optimized 8-lane code for a compute shader with barriers now and then reads groupshared memory as it
+       * was before the barrier (Core Ultra 7 155U, driver of 2026-12): results differ from run to run. Vulkan's default
+       * size is 8 there, and the driver left to choose takes 8 too. 16 lanes give the right ones, as fast.
+       */
+      .barrier_wave_size = pdev->desc.vendor_id == 0x8086 && pdev->options1.WaveLaneCountMin == 8 &&
+                           pdev->options1.WaveLaneCountMax >= 16 ? 16 : 0,
 #ifdef _WIN32
       .validator_version_max = dxil_get_validator_version(instance->dxil_validator),
 #endif

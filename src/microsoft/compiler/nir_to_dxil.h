@@ -89,6 +89,8 @@ struct nir_to_dxil_options {
    unsigned provoking_vertex;
    unsigned num_kernel_globals;
    unsigned input_clip_size;
+   /* The wave size of a compute shader with barriers and no wave operation; 0 for the pipeline's */
+   unsigned barrier_wave_size;
    enum dxil_environment environment;
    enum dxil_shader_model shader_model_max;
    enum dxil_validator_version validator_version_max;
