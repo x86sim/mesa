@@ -2335,6 +2335,10 @@ dzn_queue_submit(struct vk_queue *q,
 
    ID3D12CommandQueue_ExecuteCommandLists(queue->cmdqueue, info->command_buffer_count, cmdlists);
 
+   /* The queries' fence comes first: whoever sees one of the application's reached finds the results available. */
+   if (FAILED(ID3D12CommandQueue_Signal(queue->cmdqueue, queue->fence, ++queue->fence_point)))
+      return dzn_queue_error(device);
+
    for (uint32_t i = 0; i < info->command_buffer_count; i++) {
       struct dzn_cmd_buffer* cmd_buffer =
          container_of(info->command_buffers[i], struct dzn_cmd_buffer, vk);
@@ -2348,7 +2352,7 @@ dzn_queue_submit(struct vk_queue *q,
          mtx_lock(&range->qpool->queries_lock);
          for (uint32_t q = range->start; q < range->start + range->count; q++) {
             struct dzn_query *query = &range->qpool->queries[q];
-            query->fence_value = queue->fence_point + 1;
+            query->fence_value = queue->fence_point;
             query->fence = queue->fence;
             ID3D12Fence_AddRef(query->fence);
          }
@@ -2361,9 +2365,6 @@ dzn_queue_submit(struct vk_queue *q,
       if (result != VK_SUCCESS)
          return result;
    }
-
-   if (FAILED(ID3D12CommandQueue_Signal(queue->cmdqueue, queue->fence, ++queue->fence_point)))
-      return dzn_queue_error(device);
 
    /* D3D12 CommandQueue Wait/Signal may still return S_OK on a removed
     * device, so query device status explicitly after submitting.
