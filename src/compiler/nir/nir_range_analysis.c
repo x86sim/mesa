@@ -2600,8 +2600,33 @@ ssa_def_bits_used(const nir_def *def, unsigned comp, int recur)
             }
          }
 
+         case nir_op_umul_16x16:
+            bits_used |= all_bits & 0xffff;
+            break;
+
+         case nir_op_umad_16x16_ir3:
+            if (src_idx == 2)
+               return all_bits;
+            else
+               bits_used |= all_bits & 0xffff;
+            break;
+
+         case nir_op_umul_32x16:
+         case nir_op_imul_32x16:
+            if (src_idx == 0)
+               return all_bits;
+            bits_used |= all_bits & 0xffff;
+            break;
+
          case nir_op_imul24:
          case nir_op_umul24:
+            bits_used |= all_bits & 0xffffff;
+            break;
+
+         case nir_op_umad24:
+         case nir_op_imad24_ir3:
+            if (src_idx == 2)
+               return all_bits;
             bits_used |= all_bits & 0xffffff;
             break;
 
@@ -2651,12 +2676,10 @@ ssa_def_bits_used(const nir_def *def, unsigned comp, int recur)
             if (src_idx == 0) {
                bits_used |= ssa_def_bits_used(&use_intrin->def, comp, recur);
             } else {
-               if (use_intrin->intrinsic == nir_intrinsic_quad_broadcast) {
-                  bits_used |= 3;
-               } else {
-                  /* Subgroups larger than 128 are not a thing */
-                  bits_used |= 127;
-               }
+               /* For shuffle/broadcast indices outside of the subgroup/quad
+                * mean undefined results, so we have to require all bits.
+                */
+               return all_bits;
             }
             break;
 
@@ -2665,10 +2688,14 @@ ssa_def_bits_used(const nir_def *def, unsigned comp, int recur)
          case nir_intrinsic_clper_shift_pan:
          case nir_intrinsic_clper_accum_pan:
          case nir_intrinsic_clper_rotate_pan:
-            if (src_idx == 1)
-               bits_used |= (nir_intrinsic_cluster_size(use_intrin) * 2) - 1;
-            else
+            if (src_idx == 1) {
+               /* The lane source is read modulo twice the hardware warp size.
+                * Mali warps are at most 16 lanes.
+                */
+               bits_used |= 2 * 16 - 1;
+            } else {
                bits_used |= ssa_def_bits_used(&use_intrin->def, comp, recur);
+            }
             break;
 
          case nir_intrinsic_reduce:

@@ -293,6 +293,9 @@ static int parse_reg(const char *str)
 "setrm"                           return TOKEN(T_OP_SETRM);
 "cbits.b"                         return TOKEN(T_OP_CBITS_B);
 "shb"                             return TOKEN(T_OP_SHB);
+"addh.u32"                        return TOKEN(T_OP_ADDH_U32);
+"cat.u32"                         return TOKEN(T_OP_CAT_U32);
+"cat.u16"                         return TOKEN(T_OP_CAT_U32);
 "msad"                            return TOKEN(T_OP_MSAD);
 
                                   /* category 3: */

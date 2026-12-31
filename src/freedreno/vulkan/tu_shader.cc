@@ -3763,9 +3763,15 @@ tu_shader_create(struct tu_device *dev,
 
    struct ir3_shader *ir3_shader =
       ir3_shader_from_nir(dev->compiler, nir, &options);
+   VkResult result;
 
    shader->variant =
       ir3_shader_create_variant(ir3_shader, ir3_key, executable_info);
+   if (!shader->variant) {
+      ir3_shader_destroy(ir3_shader);
+      result = VK_ERROR_OUT_OF_HOST_MEMORY;
+      goto fail;
+   }
 
    if (ir3_exceeds_safe_constlen(shader->variant)) {
       struct ir3_shader_key safe_constlen_key = *ir3_key;
@@ -3773,6 +3779,11 @@ tu_shader_create(struct tu_device *dev,
       shader->safe_const_variant =
          ir3_shader_create_variant(ir3_shader, &safe_constlen_key,
                                    executable_info);
+      if (!shader->safe_const_variant) {
+         ir3_shader_destroy(ir3_shader);
+         result = VK_ERROR_OUT_OF_HOST_MEMORY;
+         goto fail;
+      }
    }
 
    ir3_shader_destroy(ir3_shader);
@@ -3842,14 +3853,23 @@ tu_shader_create(struct tu_device *dev,
       break;
    }
 
-   VkResult result = tu_upload_shader(dev, shader);
-   if (result != VK_SUCCESS) {
-      vk_free(&dev->vk.alloc, shader);
-      return result;
-   }
+   result = tu_upload_shader(dev, shader);
+   if (result != VK_SUCCESS)
+      goto fail;
 
    *shader_out = shader;
    return VK_SUCCESS;
+
+fail:
+   if (shader->variant)
+      ralloc_free(const_cast<struct ir3_shader_variant *>(shader->variant));
+   if (shader->safe_const_variant) {
+      ralloc_free(
+         const_cast<struct ir3_shader_variant *>(shader->safe_const_variant));
+   }
+   vk_pipeline_cache_object_finish(&shader->base);
+   vk_free(&dev->vk.alloc, shader);
+   return result;
 }
 
 static void
@@ -4086,10 +4106,12 @@ fail:
    for (mesa_shader_stage stage = MESA_SHADER_VERTEX; stage < MESA_SHADER_STAGES;
         stage = static_cast<mesa_shader_stage>(stage + 1)) {
       if (shaders[stage]) {
-         tu_shader_destroy(device, shaders[stage]);
+         vk_pipeline_cache_object_unref(&device->vk, &shaders[stage]->base);
+         shaders[stage] = NULL;
       }
       if (nir_out && nir_out[stage]) {
          ralloc_free(nir_out[stage]);
+         nir_out[stage] = NULL;
       }
    }
 

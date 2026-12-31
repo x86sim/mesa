@@ -1812,7 +1812,7 @@ ir3_valid_flags(struct ir3_instruction *instr, unsigned n, unsigned flags)
          return false;
       break;
    case 2:
-      valid_flags = ir3_cat2_absneg(compiler, instr->opc, n) | IR3_REG_CONST |
+      valid_flags = ir3_cat2_src_mods(compiler, instr->opc, n) | IR3_REG_CONST |
                     IR3_REG_RELATIV | IR3_REG_IMMED | IR3_REG_SHARED;
 
       if (flags & ~valid_flags)
@@ -1847,7 +1847,7 @@ ir3_valid_flags(struct ir3_instruction *instr, unsigned n, unsigned flags)
       }
       break;
    case 3:
-      valid_flags = ir3_cat3_absneg(compiler, instr->opc, n) | IR3_REG_RELATIV |
+      valid_flags = ir3_cat3_src_mods(compiler, instr->opc, n) | IR3_REG_RELATIV |
                     IR3_REG_SHARED;
 
       switch (instr->opc) {
@@ -1884,9 +1884,6 @@ ir3_valid_flags(struct ir3_instruction *instr, unsigned n, unsigned flags)
       }
       case OPC_DP2ACC:
       case OPC_DP4ACC:
-         break;
-      case OPC_MAD32_U16:
-         valid_flags = IR3_REG_CONST | IR3_REG_HI;
          break;
       default:
          valid_flags |= IR3_REG_CONST;
@@ -2178,7 +2175,7 @@ ir3_is_subreg_move(struct ir3_instruction *instr)
 }
 
 inline unsigned
-ir3_cat2_absneg(struct ir3_compiler *compiler, opc_t opc, unsigned src_n)
+ir3_cat2_src_mods(struct ir3_compiler *compiler, opc_t opc, unsigned src_n)
 {
    switch (opc) {
    case OPC_ADD_F:
@@ -2220,6 +2217,12 @@ ir3_cat2_absneg(struct ir3_compiler *compiler, opc_t opc, unsigned src_n)
    case OPC_ABSNEG_S:
       return IR3_REG_SABS | IR3_REG_SNEG;
 
+   case OPC_ADDH_U32:
+      return src_n == 1 ? IR3_REG_HI : 0;
+
+   case OPC_CAT_U32:
+      return IR3_REG_HI;
+
    case OPC_AND_B:
    case OPC_OR_B:
    case OPC_XOR_B:
@@ -2257,7 +2260,7 @@ ir3_cat2_absneg(struct ir3_compiler *compiler, opc_t opc, unsigned src_n)
 
 /* map cat3 instructions to valid abs/neg flags: */
 inline unsigned
-ir3_cat3_absneg(struct ir3_compiler *compiler, opc_t opc, unsigned src_n)
+ir3_cat3_src_mods(struct ir3_compiler *compiler, opc_t opc, unsigned src_n)
 {
    switch (opc) {
    case OPC_MAD_F16:
@@ -2273,6 +2276,9 @@ ir3_cat3_absneg(struct ir3_compiler *compiler, opc_t opc, unsigned src_n)
    case OPC_SAD_S16:
    case OPC_SAD_S32:
       return src_n == 1 ? IR3_REG_SNEG : 0;
+
+   case OPC_MAD32_U16:
+      return IR3_REG_HI;
 
    case OPC_MAD_U16:
    case OPC_MADSH_U16:
