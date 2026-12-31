@@ -6021,16 +6021,22 @@ dzn_CmdDrawIndexedIndirectCount(VkCommandBuffer commandBuffer,
 }
 
 VKAPI_ATTR void VKAPI_CALL
-dzn_CmdBindVertexBuffers(VkCommandBuffer commandBuffer,
-                         uint32_t firstBinding,
-                         uint32_t bindingCount,
-                         const VkBuffer *pBuffers,
-                         const VkDeviceSize *pOffsets)
+dzn_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer,
+                          uint32_t firstBinding,
+                          uint32_t bindingCount,
+                          const VkBuffer *pBuffers,
+                          const VkDeviceSize *pOffsets,
+                          const VkDeviceSize *pSizes,
+                          const VkDeviceSize *pStrides)
 {
    VK_FROM_HANDLE(dzn_cmd_buffer, cmdbuf, commandBuffer);
 
    if (!bindingCount)
       return;
+
+   /* A pipeline with dynamic strides takes them as its views are set (dzn_cmd_buffer_update_vbviews()) */
+   if (pStrides)
+      vk_cmd_set_vertex_binding_strides(&cmdbuf->vk, firstBinding, bindingCount, pStrides);
 
    D3D12_VERTEX_BUFFER_VIEW *vbviews = cmdbuf->state.vb.views;
 
@@ -6038,10 +6044,21 @@ dzn_CmdBindVertexBuffers(VkCommandBuffer commandBuffer,
       VK_FROM_HANDLE(dzn_buffer, buf, pBuffers[i]);
 
       vbviews[firstBinding + i].BufferLocation = buf->gpuva + pOffsets[i];
-      vbviews[firstBinding + i].SizeInBytes = buf->size - pOffsets[i];
+      vbviews[firstBinding + i].SizeInBytes =
+         pSizes && pSizes[i] != VK_WHOLE_SIZE ? pSizes[i] : buf->size - pOffsets[i];
    }
 
    BITSET_SET_COUNT(cmdbuf->state.vb.dirty, firstBinding, bindingCount);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+dzn_CmdBindVertexBuffers(VkCommandBuffer commandBuffer,
+                         uint32_t firstBinding,
+                         uint32_t bindingCount,
+                         const VkBuffer *pBuffers,
+                         const VkDeviceSize *pOffsets)
+{
+   dzn_CmdBindVertexBuffers2(commandBuffer, firstBinding, bindingCount, pBuffers, pOffsets, NULL, NULL);
 }
 
 VKAPI_ATTR void VKAPI_CALL
