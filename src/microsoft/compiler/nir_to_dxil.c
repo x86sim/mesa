@@ -6413,17 +6413,15 @@ lower_mem_access_bit_sizes_cb(nir_intrinsic_op intrin,
    };
 }
 
+/* A large shader finds something to improve in each round for a long time, and every pass walks
+ * all of it. What the driver's own compiler gets hardly gets better after the first round, so more
+ * follow only in the last call, for as long as the passes that DXIL needs find something.
+ */
 static void
-optimize_nir(struct nir_shader *s, const struct nir_to_dxil_options *opts)
+optimize_nir(struct nir_shader *s, const struct nir_to_dxil_options *opts, bool last)
 {
-   /* A large shader finds something to improve in each round for a long time, and every pass
-    * walks all of it. What the driver's own compiler gets hardly gets better after two rounds,
-    * so only the passes that DXIL needs go on for as long as they find something.
-    */
-   const unsigned max_opt_rounds = 2;
    struct set *skip = _mesa_pointer_set_create(NULL);
    bool progress, lowered;
-   unsigned round = 0;
    do {
       progress = lowered = false;
       NIR_LOOP_PASS_NOT_IDEMPOTENT(lowered, skip, s, nir_lower_vars_to_ssa);
@@ -6464,8 +6462,10 @@ optimize_nir(struct nir_shader *s, const struct nir_to_dxil_options *opts)
       NIR_LOOP_PASS_NOT_IDEMPOTENT(lowered, skip, s, nir_lower_pack);
       NIR_LOOP_PASS_NOT_IDEMPOTENT(lowered, skip, s, dxil_nir_remove_oob_array_accesses);
       NIR_LOOP_PASS_NOT_IDEMPOTENT(lowered, skip, s, nir_lower_system_values);
-   } while (lowered || (progress && ++round < max_opt_rounds));
+   } while (last && lowered);
    _mesa_set_destroy(skip, NULL);
+   if (!last)
+      return;
 
    /* It lowers, too: what the last round left has to be gone */
    do {
@@ -6796,7 +6796,7 @@ nir_to_dxil_impl(struct ntd_context *ctx, struct blob *blob)
 
    /* Do a round of optimization to try to vectorize loads/stores. Otherwise the addresses used for loads
     * might be too opaque for the pass to see that they're next to each other. */
-   optimize_nir(s, opts);
+   optimize_nir(s, opts, false);
 
    /* Resolve constant bound-mode SSBO ids back to real descriptors before
     * nir_opt_load_store_vectorize, whose nir_chase_binding() treats raw
@@ -6859,7 +6859,7 @@ nir_to_dxil_impl(struct ntd_context *ctx, struct blob *blob)
 
    NIR_PASS(_, s, dxil_nir_clamp_var_array_indices, nir_var_function_temp);
 
-   optimize_nir(s, opts);
+   optimize_nir(s, opts, true);
 
    NIR_PASS(_, s, nir_remove_dead_variables,
               nir_var_function_temp | nir_var_mem_constant | nir_var_mem_shared, NULL);
