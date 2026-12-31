@@ -1146,36 +1146,24 @@ dxil_spirv_nir_passes(nir_shader *nir,
    NIR_PASS(_, nir, nir_opt_dce);
    NIR_PASS(_, nir, dxil_nir_lower_double_math);
 
-   {
-      /* nir_to_dxil() goes over all of this again (optimize_nir()) */
-      const unsigned max_rounds = 2;
-      struct set *skip = _mesa_pointer_set_create(NULL);
-      bool progress;
-      unsigned round = 0;
-      do
-      {
-         progress = false;
-         NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, nir, nir_opt_copy_prop);
-         NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, nir, nir_opt_copy_prop_vars);
-         NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, nir, nir_opt_deref);
-         NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, nir, nir_opt_dce);
-         NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, nir, nir_opt_undef);
-         NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, nir, nir_opt_constant_folding);
-         NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, nir, nir_opt_cse);
-         bool loops = false;
-         NIR_LOOP_PASS_NOT_IDEMPOTENT(loops, skip, nir, nir_opt_loop);
-         if (loops) {
-            progress = true;
-            NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, nir, nir_opt_copy_prop);
-            NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, nir, nir_opt_dce);
-         }
-         NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, nir, nir_lower_vars_to_ssa);
-         NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, nir, nir_opt_algebraic);
-         NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, nir, nir_opt_dead_cf);
-         NIR_LOOP_PASS_NOT_IDEMPOTENT(progress, skip, nir, nir_opt_remove_phis);
-      } while (progress && ++round < max_rounds);
-      _mesa_set_destroy(skip, NULL);
+   /* Once: nir_to_dxil() goes over all of this again (optimize_nir()) */
+   NIR_PASS(_, nir, nir_opt_copy_prop);
+   NIR_PASS(_, nir, nir_opt_copy_prop_vars);
+   NIR_PASS(_, nir, nir_opt_deref);
+   NIR_PASS(_, nir, nir_opt_dce);
+   NIR_PASS(_, nir, nir_opt_undef);
+   NIR_PASS(_, nir, nir_opt_constant_folding);
+   NIR_PASS(_, nir, nir_opt_cse);
+   bool loops = false;
+   NIR_PASS(loops, nir, nir_opt_loop);
+   if (loops) {
+      NIR_PASS(_, nir, nir_opt_copy_prop);
+      NIR_PASS(_, nir, nir_opt_dce);
    }
+   NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+   NIR_PASS(_, nir, nir_opt_algebraic);
+   NIR_PASS(_, nir, nir_opt_dead_cf);
+   NIR_PASS(_, nir, nir_opt_remove_phis);
 
    NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_function_temp, NULL);
    NIR_PASS(_, nir, nir_split_struct_vars, nir_var_function_temp);
