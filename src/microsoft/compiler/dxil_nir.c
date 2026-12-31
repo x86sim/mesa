@@ -26,7 +26,6 @@
 
 #include "nir_builder.h"
 #include "nir_deref.h"
-#include "nir_worklist.h"
 #include "nir_to_dxil.h"
 #include "util/u_math.h"
 #include "vulkan/vulkan_core.h"
@@ -2314,34 +2313,6 @@ dxil_nir_move_consts(nir_shader *s)
                                        NULL);
 }
 
-static void
-clear_pass_flags(nir_function_impl *impl)
-{
-   nir_foreach_block(block, impl) {
-      nir_foreach_instr(instr, block) {
-         instr->pass_flags = 0;
-      }
-   }
-}
-
-static bool
-add_def_to_worklist(nir_def *def, void *state)
-{
-   nir_foreach_use_including_if(src, def) {
-      if (nir_src_is_if(src)) {
-         nir_if *nif = nir_src_use_if(src);
-         nir_foreach_block_in_cf_node(block, &nif->cf_node) {
-            nir_foreach_instr(instr, block) {
-               if (!instr->pass_flags)
-                  nir_instr_worklist_push_tail(state, instr);
-            }
-         }
-      } else
-         nir_instr_worklist_push_tail(state, nir_src_use_instr(src));
-   }
-   return true;
-}
-
 static bool
 set_input_bits(struct dxil_module *mod, nir_intrinsic_instr *intr, BITSET_WORD *input_bits, uint32_t ***tables, const uint32_t **table_sizes)
 {
@@ -2414,77 +2385,76 @@ set_output_bits(struct dxil_module *mod, nir_intrinsic_instr *intr, const BITSET
    return any_bits_set;
 }
 
-struct io_load {
-   nir_intrinsic_instr *intr;
+/* The input components some loads read, and the dependency tables they belong to. */
+struct io_input {
    uint32_t **tables;
    const uint32_t *table_sizes;
-   /* Which input components it loads */
-   BITSET_DECLARE(input_bits, 32 * DXIL_IO_ROW_COMPONENTS);
-   bool done;
+   BITSET_DECLARE(bits, 32 * DXIL_IO_ROW_COMPONENTS);
+};
+
+struct io_load {
+   nir_intrinsic_instr *intr;
+   unsigned input;
+};
+
+/* One walk of a function for up to 64 inputs: by instruction, the inputs that contribute to it. */
+struct io_walk {
+   uint64_t *inputs;
+   bool progress, has_loop;
 };
 
 static bool
-propagate_input_to_output_dependencies(struct dxil_module *mod, struct io_load *loads, unsigned num_loads)
+add_src_inputs(nir_src *src, void *state)
 {
-   const BITSET_WORD *input_bits = loads[0].input_bits;
-   uint32_t **tables = loads[0].tables;
-   const uint32_t *table_sizes = loads[0].table_sizes;
+   uint64_t **s = state;
+   *s[0] |= s[1][nir_def_instr(src->ssa)->index];
+   return true;
+}
 
-   nir_instr_worklist worklist;
-   nir_instr_worklist_init(&worklist);
-   /* What any of the loads of the same components reaches */
-   for (unsigned i = 0; i < num_loads; i++) {
-      if (loads[i].tables == tables && BITSET_EQUAL(loads[i].input_bits, loads[0].input_bits)) {
-         nir_instr_worklist_push_tail(&worklist, &loads[i].intr->instr);
-         loads[i].done = true;
-      }
-   }
-   bool any_bits_set = false;
-   nir_foreach_instr_in_worklist(instr, &worklist) {
-      if (instr->pass_flags)
-         continue;
-
-      instr->pass_flags = 1;
-      nir_foreach_def(instr, add_def_to_worklist, &worklist);
-      switch (instr->type) {
-      case nir_instr_type_jump: {
-         nir_jump_instr *jump = nir_instr_as_jump(instr);
-         switch (jump->type) {
-         case nir_jump_break:
-         case nir_jump_continue: {
-            nir_cf_node *parent = &instr->block->cf_node;
-            while (parent->type != nir_cf_node_loop)
-               parent = parent->parent;
-            nir_foreach_block_in_cf_node(block, parent)
-               nir_foreach_instr(i, block)
-               nir_instr_worklist_push_tail(&worklist, i);
+/* Hands the inputs of each instruction of `list` on to what uses it. `control` are those that decide whether the list
+ * runs, and `*loop` those that a jump of the innermost loop depends on, which contribute to the whole loop.
+ */
+static void
+walk_io_dependencies(struct io_walk *walk, struct exec_list *list, uint64_t control, uint64_t *loop)
+{
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      switch (node->type) {
+      case nir_cf_node_block:
+         nir_foreach_instr(instr, nir_cf_node_as_block(node)) {
+            uint64_t inputs = walk->inputs[instr->index] | control;
+            uint64_t *state[2] = { &inputs, walk->inputs };
+            nir_foreach_src(instr, add_src_inputs, state);
+            if (inputs != walk->inputs[instr->index]) {
+               walk->inputs[instr->index] = inputs;
+               walk->progress = true;
             }
-            break;
-         default:
-            UNREACHABLE("Don't expect any other jumps");
+            if (instr->type == nir_instr_type_jump && inputs) {
+               ASSERTED nir_jump_type jump = nir_instr_as_jump(instr)->type;
+               assert(jump == nir_jump_break || jump == nir_jump_continue);
+               *loop |= inputs;
+            }
          }
          break;
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(node);
+         uint64_t inputs = control | walk->inputs[nir_def_instr(nif->condition.ssa)->index];
+         walk_io_dependencies(walk, &nif->then_list, inputs, loop);
+         walk_io_dependencies(walk, &nif->else_list, inputs, loop);
+         break;
       }
-      case nir_instr_type_intrinsic: {
-         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-         switch (intr->intrinsic) {
-         case nir_intrinsic_store_output:
-         case nir_intrinsic_store_per_vertex_output:
-            any_bits_set |= set_output_bits(mod, intr, input_bits, tables, table_sizes);
-            break;
-            /* TODO: Memory writes */
-         default:
-            break;
-         }
+      case nir_cf_node_loop: {
+         uint64_t inputs = 0, known;
+         walk->has_loop = true;
+         do {
+            known = inputs;
+            walk_io_dependencies(walk, &nir_cf_node_as_loop(node)->body, control | known, &inputs);
+         } while (inputs != known);
          break;
       }
       default:
-         break;
+         UNREACHABLE("Don't expect a function in a function");
       }
    }
-
-   nir_instr_worklist_fini(&worklist);
-   return any_bits_set;
 }
 
 /* For every input load, compute the set of output stores that it can contribute to.
@@ -2510,8 +2480,10 @@ dxil_nir_analyze_io_dependencies(struct dxil_module *mod, nir_shader *s)
       assert(func->is_entrypoint || s->info.stage == MESA_SHADER_TESS_CTRL);
 
       /* Pass 1: input/view ID -> output dependencies */
-      struct util_dynarray loads;
+      struct util_dynarray loads, stores, inputs;
       util_dynarray_init(&loads, NULL);
+      util_dynarray_init(&stores, NULL);
+      util_dynarray_init(&inputs, NULL);
       nir_foreach_block(block, func->impl) {
          nir_foreach_instr(instr, block) {
             if (instr->type != nir_instr_type_intrinsic)
@@ -2527,24 +2499,62 @@ dxil_nir_analyze_io_dependencies(struct dxil_module *mod, nir_shader *s)
             case nir_intrinsic_load_per_vertex_input:
             case nir_intrinsic_load_interpolated_input:
                break;
+            case nir_intrinsic_store_output:
+            case nir_intrinsic_store_per_vertex_output:
+               /* TODO: Memory writes */
+               util_dynarray_append(&stores, intr);
+               continue;
             default:
                continue;
             }
 
-            struct io_load load = { .intr = intr, .tables = tables, .table_sizes = table_sizes };
-            if (set_input_bits(mod, intr, load.input_bits, &load.tables, &load.table_sizes))
-               util_dynarray_append(&loads, load);
+            struct io_input input = { .tables = tables, .table_sizes = table_sizes };
+            if (!set_input_bits(mod, intr, input.bits, &input.tables, &input.table_sizes))
+               continue;
+
+            /* Loads of the same components are one input */
+            struct io_load load = { .intr = intr };
+            util_dynarray_foreach(&inputs, struct io_input, known) {
+               if (known->tables == input.tables && BITSET_EQUAL(known->bits, input.bits))
+                  break;
+               load.input++;
+            }
+            if (load.input == util_dynarray_num_elements(&inputs, struct io_input))
+               util_dynarray_append(&inputs, input);
+            util_dynarray_append(&loads, load);
          }
       }
 
-      struct io_load *end = util_dynarray_end(&loads);
-      for (struct io_load *load = util_dynarray_begin(&loads); load < end; load++) {
-         if (load->done)
-            continue;
-         clear_pass_flags(func->impl);
-         any_bits_set |= propagate_input_to_output_dependencies(mod, load, end - load);
+      const unsigned num_inputs = util_dynarray_num_elements(&inputs, struct io_input);
+      struct io_walk walk = { 0 };
+      if (num_inputs && util_dynarray_num_elements(&stores, nir_intrinsic_instr *)) {
+         const unsigned num_instrs = nir_index_instrs(func->impl);
+         walk.inputs = rzalloc_array(NULL, uint64_t, num_instrs);
+         for (unsigned first = 0; first < num_inputs; first += 64) {
+            memset(walk.inputs, 0, num_instrs * sizeof(*walk.inputs));
+            util_dynarray_foreach(&loads, struct io_load, load) {
+               if (load->input >= first && load->input < first + 64)
+                  walk.inputs[load->intr->instr.index] |= BITFIELD64_BIT(load->input - first);
+            }
+
+            /* A definition comes before its uses but for a loop's phis */
+            do {
+               walk.progress = false;
+               walk_io_dependencies(&walk, &func->impl->body, 0, NULL);
+            } while (walk.progress && walk.has_loop);
+
+            util_dynarray_foreach(&stores, nir_intrinsic_instr *, store) {
+               u_foreach_bit64(i, walk.inputs[(*store)->instr.index]) {
+                  const struct io_input *input = util_dynarray_element(&inputs, struct io_input, first + i);
+                  any_bits_set |= set_output_bits(mod, *store, input->bits, input->tables, input->table_sizes);
+               }
+            }
+         }
+         ralloc_free(walk.inputs);
       }
       util_dynarray_fini(&loads);
+      util_dynarray_fini(&stores);
+      util_dynarray_fini(&inputs);
 
       /* Pass 2: output -> output dependencies */
       /* TODO */
