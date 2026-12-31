@@ -5263,14 +5263,14 @@ dzn_cmd_buffer_resolve_rendering_attachment_via_blit(struct dzn_cmd_buffer *cmdb
       .regionCount = 1,
       .pRegions = &region
    };
+   /* What lies outside the render area keeps its contents */
+   const D3D12_RECT *area = &cmdbuf->state.render.area;
+   region.srcOffset.x = region.dstOffset.x = area->left;
+   region.srcOffset.y = region.dstOffset.y = area->top;
+   region.extent = (VkExtent3D){ area->right - area->left, area->bottom - area->top, 1 };
    for (uint32_t level = 0; level < src_range->levelCount; ++level) {
       region.srcSubresource.mipLevel = level + src_range->baseMipLevel;
       region.dstSubresource.mipLevel = level + dst_range->baseMipLevel;
-      region.extent = (VkExtent3D){
-         u_minify(att->iview->vk.image->extent.width, region.srcSubresource.mipLevel),
-         u_minify(att->iview->vk.image->extent.height, region.srcSubresource.mipLevel),
-         u_minify(att->iview->vk.image->extent.depth, region.srcSubresource.mipLevel),
-      };
       if (!dzn_cmd_buffer_resolve_region(cmdbuf, &resolve_info,
                                          att->iview->vk.format, att->resolve.iview->vk.format,
                                          att->resolve.mode,
@@ -5329,7 +5329,18 @@ dzn_cmd_buffer_resolve_rendering_attachment(struct dzn_cmd_buffer *cmdbuf,
       dst_range.layerCount = 1;
    }
 
+   /* The whole subresource is what D3D's plain resolve takes, and all it takes of a depth */
+   D3D12_RECT *area = &cmdbuf->state.render.area;
+   const bool whole = area->left == 0 && area->top == 0 &&
+      area->right == u_minify(src->vk.image->extent.width, src->vk.base_mip_level) &&
+      area->bottom == u_minify(src->vk.image->extent.height, src->vk.base_mip_level) &&
+      area->right == u_minify(dst->vk.image->extent.width, dst->vk.base_mip_level) &&
+      area->bottom == u_minify(dst->vk.image->extent.height, dst->vk.base_mip_level);
+   const bool resolves_region = cmdbuf->cmdlist8 &&
+      pdev->options2.ProgrammableSamplePositionsTier > D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_NOT_SUPPORTED;
+
    if (force_blit_resolve ||
+       (!whole && (!resolves_region || aspect != VK_IMAGE_ASPECT_COLOR_BIT)) ||
        /* Resolve modes other than average are poorly tested / buggy */
        att->resolve.mode != VK_RESOLVE_MODE_AVERAGE_BIT ||
        /* D3D resolve API can't go from (e.g.) D32S8X24 to D32 */
@@ -5389,13 +5400,12 @@ dzn_cmd_buffer_resolve_rendering_attachment(struct dzn_cmd_buffer *cmdbuf,
          uint32_t dst_subres =
             dzn_image_range_get_subresource_index(dst_img, &dst_range, aspect, level, layer);
 
-         if (cmdbuf->cmdlist8 &&
-             pdev->options2.ProgrammableSamplePositionsTier > D3D12_PROGRAMMABLE_SAMPLE_POSITIONS_TIER_NOT_SUPPORTED) {
+         if (resolves_region) {
             ID3D12GraphicsCommandList8_ResolveSubresourceRegion(cmdbuf->cmdlist8,
                                                                 dst_img->res, dst_subres,
-                                                                0, 0,
+                                                                whole ? 0 : area->left, whole ? 0 : area->top,
                                                                 src_img->res, src_subres,
-                                                                NULL,
+                                                                whole ? NULL : area,
                                                                 format,
                                                                 dzn_get_resolve_mode(att->resolve.mode));
          } else {
