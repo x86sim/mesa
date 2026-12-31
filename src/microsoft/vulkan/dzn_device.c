@@ -895,13 +895,35 @@ dzn_physical_device_get_features(const struct dzn_physical_device *pdev,
    };
 }
 
+/* The sample counts every kind of attachment takes: 1 and 4, which D3D12 has everywhere, and of 2 and 8 what the
+ * device says of its common color and depth formats. vkGetPhysicalDeviceImageFormatProperties() answers for each format.
+ */
+static VkSampleCountFlags
+dzn_physical_device_get_sample_counts(const struct dzn_physical_device *pdev)
+{
+   static const DXGI_FORMAT formats[] = {
+      DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM,
+      DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
+      DXGI_FORMAT_D16_UNORM, DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+   };
+   VkSampleCountFlags counts = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT;
+
+   for (uint32_t samples = VK_SAMPLE_COUNT_2_BIT; samples <= VK_SAMPLE_COUNT_8_BIT; samples *= 4) {
+      bool all = true;
+      for (uint32_t i = 0; i < ARRAY_SIZE(formats) && all; i++)
+         all = dzn_dxgi_format_supports_msaa(pdev, formats[i], samples);
+      if (all)
+         counts |= samples;
+   }
+   return counts;
+}
+
 static void
 dzn_physical_device_get_properties(const struct dzn_physical_device *pdev,
                                    struct vk_properties *properties)
 {
    struct dzn_instance *instance = container_of(pdev->vk.instance, struct dzn_instance, vk);
-   /* minimum from the D3D and Vulkan specs */
-   const VkSampleCountFlags supported_sample_counts = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT;
+   const VkSampleCountFlags supported_sample_counts = dzn_physical_device_get_sample_counts(pdev);
    const uint32_t max_view_descs = pdev->options19.MaxViewDescriptorHeapSize;
    const uint32_t max_sampler_descs =
       pdev->options19.MaxSamplerDescriptorHeapSizeWithStaticSamplers;
