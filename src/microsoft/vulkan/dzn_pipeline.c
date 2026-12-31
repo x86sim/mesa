@@ -1424,6 +1424,8 @@ dzn_graphics_pipeline_compile_shaders(struct dzn_device *device,
       bool requires_runtime_data;
       NIR_PASS(_, pipeline->templates.shaders[MESA_SHADER_GEOMETRY].nir, dxil_spirv_nir_lower_yz_flip,
                  &conf, &requires_runtime_data);
+      /* For the flip and a dynamic depth bias, which read it */
+      dxil_spirv_nir_add_runtime_data(pipeline->templates.shaders[MESA_SHADER_GEOMETRY].nir, &conf);
 
       active_stage_mask |= (1 << MESA_SHADER_GEOMETRY);
       memcpy(stages[MESA_SHADER_GEOMETRY].spirv_hash, stages[MESA_SHADER_VERTEX].spirv_hash, BLAKE3_KEY_LEN);
