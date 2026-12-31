@@ -50,8 +50,6 @@ half_rounded(nir_builder *b, nir_def *value, nir_def *guard, nir_def *sticky,
              nir_def *sign, nir_rounding_mode mode)
 {
    switch (mode) {
-   case nir_rounding_mode_rtne:
-      return nir_iadd(b, value, nir_iand(b, guard, nir_ior(b, sticky, value)));
    case nir_rounding_mode_ru:
       sign = nir_ushr_imm(b, sign, 31);
       return nir_iadd(b, value, nir_iand(b, nir_inot(b, sign), nir_ior(b, guard, sticky)));
@@ -63,9 +61,39 @@ half_rounded(nir_builder *b, nir_def *value, nir_def *guard, nir_def *sticky,
    }
 }
 
+/* To nearest even, without control flow: a shader can have over a thousand of these. */
+static nir_def *
+float_to_half_rtne(nir_builder *b, nir_def *src)
+{
+   nir_def *abs = nir_iand_imm(b, src, 0x7FFFFFFF);
+
+   /* FP16 will be normal: change the exponent's bias, add just under half of the last place kept, or half where that
+    * is odd, and cut off the rest. What is too large becomes INF.
+    */
+   nir_def *odd = nir_iand_imm(b, nir_ushr_imm(b, abs, 13), 1);
+   nir_def *rounded = nir_iadd(b, abs, nir_iadd_imm(b, odd, 0xFFF - (112 << 23)));
+   nir_def *normal = nir_umin(b, nir_ushr_imm(b, rounded, 13), nir_imm_int(b, 0x7C00));
+
+   /* FP16 will be denormal: a FP32 from 0.5 up to 1 has the same last place, so the addition rounds. */
+   const uint32_t fp_math_ctrl = b->fp_math_ctrl;
+   b->fp_math_ctrl = nir_fp_no_fast_math;
+   nir_def *sum = nir_fadd_imm(b, abs, 0.5);
+   b->fp_math_ctrl = fp_math_ctrl;
+   nir_def *denormal = nir_iadd_imm(b, sum, -0x3F000000);
+
+   nir_def *fp16 = nir_bcsel(b, nir_ilt_imm(b, abs, 113 << 23), denormal, normal);
+   fp16 = nir_bcsel(b, nir_igt_imm(b, abs, 255 << 23), nir_imm_int(b, 0x7E00), fp16);
+
+   nir_def *sign = nir_iand_imm(b, nir_ushr_imm(b, src, 16), 0x8000);
+   return nir_u2u16(b, nir_ior(b, fp16, sign));
+}
+
 static nir_def *
 float_to_half_impl(nir_builder *b, nir_def *src, nir_rounding_mode mode)
 {
+   if (mode == nir_rounding_mode_rtne)
+      return float_to_half_rtne(b, src);
+
    nir_def *f32infinity = nir_imm_int(b, 255 << 23);
    nir_def *f16max = nir_imm_int(b, (127 + 16) << 23);
 
@@ -73,8 +101,8 @@ float_to_half_impl(nir_builder *b, nir_def *src, nir_rounding_mode mode)
    nir_def *one = nir_imm_int(b, 1);
 
    nir_def *abs = nir_iand_imm(b, src, 0x7FFFFFFF);
-   /* NaN or INF. For rtne, overflow also becomes INF, so combine the comparisons */
-   nir_push_if(b, nir_ige(b, abs, mode == nir_rounding_mode_rtne ? f16max : f32infinity));
+   /* NaN or INF */
+   nir_push_if(b, nir_ige(b, abs, f32infinity));
    nir_def *inf_nanfp16 = nir_bcsel(b,
                                     nir_ilt(b, f32infinity, abs),
                                     nir_imm_int(b, 0x7E00),
@@ -82,26 +110,24 @@ float_to_half_impl(nir_builder *b, nir_def *src, nir_rounding_mode mode)
    nir_push_else(b, NULL);
 
    nir_def *overflowed_fp16 = NULL;
-   if (mode != nir_rounding_mode_rtne) {
-      /* Handle overflow */
-      nir_push_if(b, nir_ige(b, abs, f16max));
-      switch (mode) {
-      case nir_rounding_mode_rtz:
-         overflowed_fp16 = nir_imm_int(b, 0x7BFF);
-         break;
-      case nir_rounding_mode_ru:
-         /* Negative becomes max float, positive becomes inf */
-         overflowed_fp16 = nir_bcsel(b, nir_i2b(b, sign), nir_imm_int(b, 0x7BFF), nir_imm_int(b, 0x7C00));
-         break;
-      case nir_rounding_mode_rd:
-         /* Negative becomes inf, positive becomes max float */
-         overflowed_fp16 = nir_bcsel(b, nir_i2b(b, sign), nir_imm_int(b, 0x7C00), nir_imm_int(b, 0x7BFF));
-         break;
-      default:
-         UNREACHABLE("Should've been handled already");
-      }
-      nir_push_else(b, NULL);
+   /* Handle overflow */
+   nir_push_if(b, nir_ige(b, abs, f16max));
+   switch (mode) {
+   case nir_rounding_mode_rtz:
+      overflowed_fp16 = nir_imm_int(b, 0x7BFF);
+      break;
+   case nir_rounding_mode_ru:
+      /* Negative becomes max float, positive becomes inf */
+      overflowed_fp16 = nir_bcsel(b, nir_i2b(b, sign), nir_imm_int(b, 0x7BFF), nir_imm_int(b, 0x7C00));
+      break;
+   case nir_rounding_mode_rd:
+      /* Negative becomes inf, positive becomes max float */
+      overflowed_fp16 = nir_bcsel(b, nir_i2b(b, sign), nir_imm_int(b, 0x7C00), nir_imm_int(b, 0x7BFF));
+      break;
+   default:
+      UNREACHABLE("Should've been handled already");
    }
+   nir_push_else(b, NULL);
 
    nir_def *zero = nir_imm_int(b, 0);
 
@@ -154,11 +180,8 @@ float_to_half_impl(nir_builder *b, nir_def *src, nir_rounding_mode mode)
    nir_pop_if(b, NULL);
    nir_def *finite_fp16 = nir_if_phi(b, normal_fp16, underflowed_or_denorm_fp16);
 
-   nir_def *finite_or_overflowed_fp16 = finite_fp16;
-   if (mode != nir_rounding_mode_rtne) {
-      nir_pop_if(b, NULL);
-      finite_or_overflowed_fp16 = nir_if_phi(b, overflowed_fp16, finite_fp16);
-   }
+   nir_pop_if(b, NULL);
+   nir_def *finite_or_overflowed_fp16 = nir_if_phi(b, overflowed_fp16, finite_fp16);
 
    nir_pop_if(b, NULL);
    nir_def *fp16 = nir_if_phi(b, inf_nanfp16, finite_or_overflowed_fp16);
