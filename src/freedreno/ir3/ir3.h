@@ -1882,6 +1882,8 @@ ir3_cat2_int(opc_t opc)
    case OPC_MUL_U24:
    case OPC_MUL_S24:
    case OPC_MULL_U:
+   case OPC_ADDH_U32:
+   case OPC_CAT_U32:
    case OPC_CLZ_S:
    case OPC_ABSNEG_S:
    case OPC_AND_B:
@@ -1906,11 +1908,11 @@ ir3_cat2_int(opc_t opc)
 }
 
 /* map cat2 instruction to valid abs/neg flags: */
-unsigned ir3_cat2_absneg(struct ir3_compiler *compiler, opc_t opc,
+unsigned ir3_cat2_src_mods(struct ir3_compiler *compiler, opc_t opc,
                          unsigned src_n);
 
 /* map cat3 instructions to valid abs/neg flags: */
-unsigned ir3_cat3_absneg(struct ir3_compiler *compiler, opc_t opc,
+unsigned ir3_cat3_src_mods(struct ir3_compiler *compiler, opc_t opc,
                          unsigned src_n);
 
 static inline bool
@@ -3041,6 +3043,8 @@ INSTR2S(GETBIT_B)
 INSTR1(SETRM)
 INSTR1S(CBITS_B)
 INSTR2S(SHB)
+INSTR2S(ADDH_U32)
+INSTR2S(CAT_U32)
 INSTR2S(MSAD)
 
 /* cat3 instructions: */
@@ -3050,6 +3054,7 @@ INSTR3(MAD_S16)
 INSTR3(MADSH_M16)
 INSTR3(MAD_U24)
 INSTR3(MAD_S24)
+INSTR3(MAD32_U16)
 INSTR3(MAD_F16)
 INSTR3(MAD_F32)
 INSTR3(MAD32_BF16)

@@ -163,12 +163,7 @@ static const nir_shader_compiler_options ir3_base_options = {
    .has_imul24 = true,
    .has_umul24 = true,
    .has_umad24 = true,
-
-    /* umul24 can be fused to umad24, there is no known umad version
-     * that does 16bit * 16bit + 32bit.
-     */
-   .has_umul_16x16 = false,
-
+   .has_umul_16x16 = true,
    .has_umul_32x16 = true,
    .has_icsel_eqz32 = true,
    .has_icsel_eqz16 = true,
@@ -413,6 +408,13 @@ ir3_compiler_create(struct fd_device *dev, const struct fd_dev_id *dev_id,
    compiler->nir_options.has_iadd3 = dev_info->props.has_sad;
    /* MGEN.B doesn't seem to produce useful results on FD307 */
    compiler->nir_options.has_bfm = compiler->gen >= 4;
+   if (dev_info->props.has_mad32_u16_addh_cat) {
+      /* Keep pack_32_2x16_split and pack_half_2x16_split for cat.u16, but
+       * still lower the unpacks.
+       */
+      compiler->nir_options.lower_pack_split = false;
+      compiler->nir_options.lower_unpack_32_2x16_split = true;
+   }
 
    /* cbits.b, bfrev.b and clz.s do not write their result on a306, and
     * clz.b returns 32 (not -1) for an input of 0, which is uclz.
