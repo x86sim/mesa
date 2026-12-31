@@ -368,9 +368,14 @@ dzn_cmd_buffer_require_layout(struct dzn_cmd_buffer *cmdbuf,
 
    D3D12_BARRIER_LAYOUT current_d3d_layout = dzn_vk_layout_to_d3d_layout(current_layout, cmdbuf->type, range->aspectMask);
    if (current_d3d_layout != needed_layout) {
+      /* Depth writes are named: behind the common access Intel's driver leaves the depth compressed, and a shader
+       * that resolves it reads zeros.
+       */
       dzn_cmd_buffer_image_barrier(cmdbuf, image,
                                    D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_ALL,
-                                   D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_COMMON,
+                                   current_d3d_layout == D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE ?
+                                      D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE : D3D12_BARRIER_ACCESS_COMMON,
+                                   D3D12_BARRIER_ACCESS_COMMON,
                                    current_d3d_layout, needed_layout, range);
    }
    return current_d3d_layout;
