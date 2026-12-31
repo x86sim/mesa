@@ -404,6 +404,18 @@ parse_alu(struct vectorize_ctx *ctx, nir_scalar *def, nir_op op, uint64_t *c, bo
    return true;
 }
 
+/* Whether the descriptor is one of a binding, whose offset has the alignment
+ * that the driver asks of bindings. Dozen loads one from each buffer address,
+ * and its offset can be any byte.
+ */
+static bool
+is_bound_descriptor(nir_intrinsic_instr *intrin)
+{
+   nir_intrinsic_instr *index = nir_src_as_intrinsic(intrin->src[0]);
+   return index && (index->intrinsic == nir_intrinsic_vulkan_resource_index ||
+                    index->intrinsic == nir_intrinsic_vulkan_resource_reindex);
+}
+
 /* Parses an offset expression such as "a * 16 + 4" and "(a * 16 + 4) * 64 + 32". */
 static struct offset_term
 parse_offset(struct vectorize_ctx *ctx, nir_scalar base, uint64_t *offset, bool require_nuw)
@@ -491,7 +503,8 @@ parse_offset(struct vectorize_ctx *ctx, nir_scalar base, uint64_t *offset, bool 
 
    if (nir_def_is_intrinsic(base.def)) {
       nir_intrinsic_instr *intrin = nir_def_as_intrinsic(base.def);
-      if (intrin->intrinsic == nir_intrinsic_load_vulkan_descriptor ||
+      if ((intrin->intrinsic == nir_intrinsic_load_vulkan_descriptor &&
+           is_bound_descriptor(intrin)) ||
           intrin->intrinsic == nir_intrinsic_load_heap_descriptor)
          base.def = NULL;
    }
