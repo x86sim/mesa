@@ -21,6 +21,10 @@
  * IN THE SOFTWARE.
  */
 
+#ifndef _WIN32
+#include <dlfcn.h>
+#endif
+
 #include "dzn_private.h"
 
 #include "util/format/u_format.h"
@@ -404,6 +408,13 @@ d3d12_create_device(struct util_dl_library *d3d12_mod, IUnknown *adapter, ID3D12
          return NULL;
       }
    }
+
+#ifndef _WIN32
+   /* Threads that used D3D12 run a destructor of libd3d12core.so as they end. D3D12 loads and unloads that library
+    * itself, and a thread that ends after the last device was gone jumped into nothing.
+    */
+   dlopen("libd3d12core.so", RTLD_LAZY | RTLD_NOLOAD | RTLD_NODELETE);
+#endif
    return dev;
 }
 
