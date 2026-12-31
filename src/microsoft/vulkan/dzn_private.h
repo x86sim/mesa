@@ -708,6 +708,7 @@ struct dzn_cmd_buffer_state {
    struct dzn_descriptor_heap *heaps[NUM_POOL_TYPES];
    struct dzn_graphics_pipeline_variant_key pipeline_variant;
    struct {
+      bool active;
       VkRenderingFlags flags;
       D3D12_RECT area;
       uint32_t layer_count;
