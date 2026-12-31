@@ -1829,20 +1829,33 @@ emit_threads(struct ntd_context *ctx)
    return dxil_get_metadata_node(&ctx->mod, threads_nodes, ARRAY_SIZE(threads_nodes));
 }
 
+/* The wave size a compute shader states, 0 for none: its pipeline's, or for a shader with barriers and no wave operation,
+ * which cannot see its size, the one nir_to_dxil_options::barrier_wave_size asks for. */
+static unsigned
+wave_size(const struct ntd_context *ctx)
+{
+   const shader_info *info = &ctx->shader->info;
+   if (ctx->mod.minor_version < 6)
+      return 0;
+   if (ctx->opts->barrier_wave_size && info->uses_control_barrier && !ctx->mod.feats.wave_ops)
+      return ctx->opts->barrier_wave_size;
+   return info->min_subgroup_size == info->max_subgroup_size &&
+          info->min_subgroup_size == info->api_subgroup_size &&
+          info->min_subgroup_size > 1 ? info->min_subgroup_size : 0;
+}
+
 static const struct dxil_mdnode *
 emit_wave_size(struct ntd_context *ctx)
 {
-   const nir_shader *s = ctx->shader;
-   const struct dxil_mdnode *wave_size_node = dxil_get_metadata_int32(&ctx->mod, s->info.min_subgroup_size);
+   const struct dxil_mdnode *wave_size_node = dxil_get_metadata_int32(&ctx->mod, wave_size(ctx));
    return dxil_get_metadata_node(&ctx->mod, &wave_size_node, 1);
 }
 
 static const struct dxil_mdnode *
 emit_wave_size_range(struct ntd_context *ctx)
 {
-   const nir_shader *s = ctx->shader;
    const struct dxil_mdnode *wave_size_nodes[3];
-   wave_size_nodes[0] = dxil_get_metadata_int32(&ctx->mod, s->info.min_subgroup_size);
+   wave_size_nodes[0] = dxil_get_metadata_int32(&ctx->mod, wave_size(ctx));
    wave_size_nodes[1] = wave_size_nodes[0];
    wave_size_nodes[2] = wave_size_nodes[0];
    return dxil_get_metadata_node(&ctx->mod, wave_size_nodes, ARRAY_SIZE(wave_size_nodes));
@@ -2072,10 +2085,7 @@ emit_metadata(struct ntd_context *ctx)
    } else if (ctx->mod.shader_kind == DXIL_COMPUTE_SHADER) {
       if (!emit_tag(ctx, DXIL_SHADER_TAG_NUM_THREADS, emit_threads(ctx)))
          return false;
-      if (ctx->mod.minor_version >= 6 &&
-          ctx->shader->info.min_subgroup_size == ctx->shader->info.max_subgroup_size &&
-          ctx->shader->info.min_subgroup_size == ctx->shader->info.api_subgroup_size &&
-          ctx->shader->info.min_subgroup_size > 1) {
+      if (wave_size(ctx)) {
          if (ctx->mod.minor_version < 8) {
             if (!emit_tag(ctx, DXIL_SHADER_TAG_WAVE_SIZE, emit_wave_size(ctx)))
                return false;
@@ -6518,11 +6528,9 @@ void dxil_fill_validation_state(struct ntd_context *ctx,
       psv2->num_threads_x = MAX2(ctx->shader->info.workgroup_size[0], 1);
       psv2->num_threads_y = MAX2(ctx->shader->info.workgroup_size[1], 1);
       psv2->num_threads_z = MAX2(ctx->shader->info.workgroup_size[2], 1);
-      if (ctx->shader->info.min_subgroup_size == ctx->shader->info.max_subgroup_size &&
-          ctx->shader->info.min_subgroup_size == ctx->shader->info.api_subgroup_size &&
-          ctx->shader->info.min_subgroup_size > 1) {
-         psv0->max_expected_wave_lane_count = ctx->shader->info.min_subgroup_size;
-         psv0->min_expected_wave_lane_count = ctx->shader->info.min_subgroup_size;
+      if (wave_size(ctx)) {
+         psv0->max_expected_wave_lane_count = wave_size(ctx);
+         psv0->min_expected_wave_lane_count = wave_size(ctx);
       }
       break;
    case DXIL_GEOMETRY_SHADER:
