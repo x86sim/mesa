@@ -438,6 +438,8 @@ struct dzn_nir_options {
  * max[rt][c] is 2^bits - 1 for a channel rounded, 0 for one left alone. DZN_UNORM_ROUNDING=false turns it off. */
 struct dzn_unorm_round {
    float max[MAX_RTS][4];
+   /* The attachments whose images exchange red and blue (dzn_format_exchanges_red_blue()), rounded or not */
+   uint32_t exchanged;
 };
 
 static bool
@@ -446,6 +448,10 @@ dzn_unorm_round_init(struct dzn_unorm_round *r,
                      const VkFormat *color_fmts, uint32_t color_count)
 {
    memset(r, 0, sizeof(*r));
+   for (uint32_t rt = 0; rt < MIN2(color_count, MAX_RTS); rt++) {
+      if (dzn_format_exchanges_red_blue(color_fmts[rt]))
+         r->exchanged |= BITFIELD_BIT(rt);
+   }
    if (!debug_get_bool_option("DZN_UNORM_ROUNDING", true))
       return false;
 
@@ -500,7 +506,7 @@ dzn_nir_round_unorm_output(nir_builder *b, nir_intrinsic_instr *intr, void *data
       return false;
 
    nir_variable *var = deref->var;
-   if (var->data.location < FRAG_RESULT_DATA0 || var->data.index != 0)
+   if (var->data.location < FRAG_RESULT_DATA0)
       return false;
 
    unsigned rt = var->data.location - FRAG_RESULT_DATA0;
@@ -509,8 +515,10 @@ dzn_nir_round_unorm_output(nir_builder *b, nir_intrinsic_instr *intr, void *data
        glsl_get_base_type(glsl_without_array(var->type)) != GLSL_TYPE_FLOAT)
       return false;
 
-   const float *max = r->max[rt];
-   bool any = false;
+   const bool exchanged = r->exchanged & BITFIELD_BIT(rt);
+   static const float unrounded[4];
+   const float *max = var->data.index == 0 ? r->max[rt] : unrounded;
+   bool any = exchanged;
    for (unsigned c = 0; c < val->num_components; c++) {
       unsigned comp = var->data.location_frac + c;
       if (comp < 4 && max[comp] != 0)
@@ -530,6 +538,21 @@ dzn_nir_round_unorm_output(nir_builder *b, nir_intrinsic_instr *intr, void *data
          x = nir_fmul_imm(b, x, 1.0 / max[comp]);
       }
       comps[c] = x;
+   }
+   if (exchanged) {
+      /* The whole output: a channel the shader does not write is undefined, wherever the image holds it */
+      nir_def *four[4];
+      for (unsigned c = 0; c < 4; c++) {
+         const unsigned from = c == 0 ? 2 : c == 2 ? 0 : c, at = from - var->data.location_frac;
+         four[c] = from >= var->data.location_frac && at < val->num_components ? comps[at] : nir_undef(b, 1, 32);
+      }
+      var->type = glsl_vec4_type();
+      var->data.location_frac = 0;
+      deref->type = var->type;
+      intr->num_components = 4;
+      nir_intrinsic_set_write_mask(intr, 0xf);
+      nir_src_rewrite(&intr->src[1], nir_vec(b, four, 4));
+      return true;
    }
    nir_src_rewrite(&intr->src[1], nir_vec(b, comps, val->num_components));
    return true;
@@ -2235,6 +2258,7 @@ static void
 dzn_graphics_pipeline_translate_blend(struct dzn_graphics_pipeline *pipeline,
                                       D3D12_PIPELINE_STATE_STREAM_DESC *out,
                                       const VkGraphicsPipelineCreateInfo *in,
+                                      const VkFormat *vk_fmts,
                                       const DXGI_FORMAT *rt_fmts,
                                       uint32_t rt_count)
 {
@@ -2279,6 +2303,15 @@ dzn_graphics_pipeline_translate_blend(struct dzn_graphics_pipeline *pipeline,
       desc->RenderTarget[i].RenderTargetWriteMask =
          is_r9g9b9e5 ? D3D12_COLOR_WRITE_ENABLE_ALL :
          in_blend->pAttachments[i].colorWriteMask;
+      if (i < rt_count && dzn_format_exchanges_red_blue(vk_fmts[i])) {
+         const VkColorComponentFlags mask = in_blend->pAttachments[i].colorWriteMask;
+         desc->RenderTarget[i].RenderTargetWriteMask =
+            (mask & (VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_A_BIT)) |
+            (mask & VK_COLOR_COMPONENT_R_BIT ? D3D12_COLOR_WRITE_ENABLE_BLUE : 0) |
+            (mask & VK_COLOR_COMPONENT_B_BIT ? D3D12_COLOR_WRITE_ENABLE_RED : 0);
+         /* One set of constants for all attachments: that of an exchanged one wins */
+         pipeline->blend.exchange_red_blue |= in_blend->pAttachments[i].blendEnable;
+      }
 
       if (r9g9b9e5_disable_write) {
          desc->RenderTarget[i].SrcBlend = D3D12_BLEND_ZERO;
@@ -2592,7 +2625,7 @@ dzn_graphics_pipeline_create(struct dzn_device *device,
    }
 
    dzn_graphics_pipeline_translate_blend(pipeline, stream_desc, pCreateInfo,
-                                         rt_fmts, rt_count);
+                                         color_fmts, rt_fmts, rt_count);
 
    if (rt_count > 0) {
       d3d12_gfx_pipeline_state_stream_new_desc(stream_desc, RENDER_TARGET_FORMATS, struct D3D12_RT_FORMAT_ARRAY, rts);

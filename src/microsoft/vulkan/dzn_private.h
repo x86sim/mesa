@@ -158,7 +158,8 @@ struct dzn_meta_blit_key {
          uint32_t resolve_mode : 3;
          uint32_t linear_filter : 1;
          uint32_t stencil_bit : 4;
-         uint32_t padding : 5;
+         uint32_t exchange_red_blue : 1;
+         uint32_t padding : 4;
       };
       const uint64_t u64;
    };
@@ -1131,6 +1132,8 @@ struct dzn_graphics_pipeline {
 
    struct {
       bool dynamic_constants;
+      /* The blended attachments' images exchange red and blue: their blend constants too */
+      bool exchange_red_blue;
       float constants[4];
    } blend;
 
@@ -1389,6 +1392,16 @@ struct dzn_sampler {
     (_image)->vk.mip_levels - (_range)->baseMipLevel : (_range)->levelCount)
 
 DXGI_FORMAT dzn_pipe_to_dxgi_format(enum pipe_format in);
+
+/* Whether images of the format hold its bits in a DXGI format whose red and blue are the format's blue and red.
+ * D3D12 has no BGR10A2: a sampled view swizzles the two back, and what is written to such an image (a fragment
+ * shader's colors, clears, blits) has them exchanged first. Storage images and texel buffers are not offered.
+ */
+static inline bool
+dzn_format_exchanges_red_blue(VkFormat format)
+{
+   return format == VK_FORMAT_A2R10G10B10_UNORM_PACK32;
+}
 DXGI_FORMAT dzn_get_typeless_dxgi_format(DXGI_FORMAT in);
 D3D12_FILTER dzn_translate_sampler_filter(const struct dzn_physical_device *pdev,
                                           const VkSamplerCreateInfo *create_info);

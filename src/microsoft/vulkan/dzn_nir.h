@@ -128,7 +128,8 @@ struct dzn_nir_blit_info {
          /* x86sim: bits of every channel of a UNORM destination the shader rounds its output to (0: none), as
           * graphics pipelines do (dzn_unorm_round in dzn_pipeline.c) */
          uint32_t unorm_bits : 5;
-         uint32_t padding : 4;
+         uint32_t exchange_red_blue : 1;
+         uint32_t padding : 3;
       };
       const uint32_t hash_key;
    };

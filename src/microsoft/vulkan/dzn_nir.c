@@ -856,6 +856,10 @@ dzn_nir_blit_fs(const struct dzn_nir_blit_info *info)
          res = nir_fround_even(&b, nir_fmul_imm(&b, nir_fsat(&b, res), max));
          res = nir_fmul_imm(&b, res, 1.0 / max);
       }
+      if (info->exchange_red_blue) {
+         const unsigned bgra[] = { 2, 1, 0, 3 };
+         res = nir_swizzle(&b, res, bgra, 4);
+      }
       nir_store_var(&b, out, nir_trim_vector(&b, res, out_comps), 0xf);
    }
 
