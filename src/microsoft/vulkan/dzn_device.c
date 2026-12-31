@@ -1549,6 +1549,13 @@ dzn_physical_device_get_legacy_format_properties(VkFormat format,
          VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
    }
 
+   /* A shader's stores go to a storage image as they are, and a texel buffer's view has no swizzle. */
+   if (dzn_format_exchanges_red_blue(format)) {
+      base_props->optimalTilingFeatures &= ~(VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT);
+      base_props->bufferFeatures &= VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
+                                    VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT;
+   }
+
    /* depth/stencil format shouldn't advertise buffer features */
    if (vk_format_is_depth_or_stencil(format))
       base_props->bufferFeatures = 0;
@@ -1774,7 +1781,9 @@ dzn_physical_device_get_image_format_properties(struct dzn_physical_device *pdev
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
    if ((usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
-       (!(dfmt_info.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW) || is_bgra4))
+       (!(dfmt_info.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW) || is_bgra4 ||
+        /* Only through a view of another format */
+        (dzn_format_exchanges_red_blue(info->format) && !(info->flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT))))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
 
    if (info->type == VK_IMAGE_TYPE_3D && info->tiling != VK_IMAGE_TILING_OPTIMAL)

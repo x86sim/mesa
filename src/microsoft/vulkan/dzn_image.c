@@ -147,7 +147,12 @@ dzn_image_create(struct dzn_device *device,
           !dzn_dxgi_format_supports_msaa(pdev, dxgi_fmt, pCreateInfo->samples))
          continue;
 
-      castable_formats[image->castable_format_count++] = dxgi_fmt;
+      /* Two Vulkan formats may be one of D3D12's */
+      bool listed = false;
+      for (uint32_t j = 0; j < image->castable_format_count; j++)
+         listed |= castable_formats[j] == dxgi_fmt;
+      if (!listed)
+         castable_formats[image->castable_format_count++] = dxgi_fmt;
    }
 
    vk_free2(&device->vk.alloc, pAllocator, compat_formats);
@@ -1084,6 +1089,15 @@ dzn_image_view_prepare_srv_desc(struct dzn_image_view *iview)
       translate_swizzle(iview->vk.swizzle.b, 2),
       translate_swizzle(iview->vk.swizzle.a, 3),
    };
+
+   if (dzn_format_exchanges_red_blue(iview->vk.format)) {
+      for (uint32_t i = 0; i < ARRAY_SIZE(swz); i++) {
+         if (swz[i] == D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0)
+            swz[i] = D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_2;
+         else if (swz[i] == D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_2)
+            swz[i] = D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0;
+      }
+   }
 
    /* Swap components to fake B4G4R4A4 support. */
    if (iview->vk.format == VK_FORMAT_B4G4R4A4_UNORM_PACK16) {

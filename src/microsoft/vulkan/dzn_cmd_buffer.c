@@ -2277,6 +2277,9 @@ adjust_clear_color(struct dzn_physical_device *pdev,
       }
    }
 
+   if (dzn_format_exchanges_red_blue(format))
+      SWAP(out.float32[0], out.float32[2]);
+
    // D3D12 doesn't support bgra4, so we map it to rgba4 and swizzle things
    // manually where it matters, like here, in the clear path.
    if (format == VK_FORMAT_B4G4R4A4_UNORM_PACK16) {
@@ -3173,6 +3176,7 @@ dzn_cmd_buffer_blit_set_pipeline(struct dzn_cmd_buffer *cmdbuf,
       /* Filter doesn't need to be part of the key if we're not embedding a static sampler */
       .linear_filter = filter == VK_FILTER_LINEAR && device->support_static_samplers,
       .stencil_bit = stencil_bit,
+      .exchange_red_blue = dzn_format_exchanges_red_blue(dst_format),
       .padding = 0,
    };
 
@@ -4008,9 +4012,16 @@ dzn_cmd_buffer_update_zsa(struct dzn_cmd_buffer *cmdbuf)
 static void
 dzn_cmd_buffer_update_blend_constants(struct dzn_cmd_buffer *cmdbuf)
 {
-   if (cmdbuf->state.dirty & DZN_CMD_DIRTY_BLEND_CONSTANTS)
-      ID3D12GraphicsCommandList1_OMSetBlendFactor(cmdbuf->cmdlist,
-                                                  cmdbuf->state.blend.constants);
+   if (cmdbuf->state.dirty & DZN_CMD_DIRTY_BLEND_CONSTANTS) {
+      const struct dzn_graphics_pipeline *gfx = (const struct dzn_graphics_pipeline *)
+         cmdbuf->state.bindpoint[VK_PIPELINE_BIND_POINT_GRAPHICS].pipeline;
+      float constants[4];
+
+      memcpy(constants, cmdbuf->state.blend.constants, sizeof(constants));
+      if (gfx->blend.exchange_red_blue)
+         SWAP(constants[0], constants[2]);
+      ID3D12GraphicsCommandList1_OMSetBlendFactor(cmdbuf->cmdlist, constants);
+   }
 }
 
 static void
@@ -5636,6 +5647,9 @@ dzn_CmdBindPipeline(VkCommandBuffer commandBuffer,
    cmdbuf->state.bindpoint[pipelineBindPoint].dirty |= DZN_CMD_BINDPOINT_DIRTY_PIPELINE;
    if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS) {
       const struct dzn_graphics_pipeline *gfx = (const struct dzn_graphics_pipeline *)pipeline;
+
+      /* Their order is the pipeline's */
+      cmdbuf->state.dirty |= DZN_CMD_DIRTY_BLEND_CONSTANTS;
 
       if (!gfx->vp.dynamic) {
          memcpy(cmdbuf->state.viewports, gfx->vp.desc,

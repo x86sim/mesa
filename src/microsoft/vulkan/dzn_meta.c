@@ -749,6 +749,7 @@ dzn_meta_blit_create(struct dzn_device *device, const struct dzn_meta_blit_key *
       .resolve_mode = key->resolve_mode,
       .stencil_fallback = key->loc == FRAG_RESULT_STENCIL && key->stencil_bit != 0xf,
       .unorm_bits = key->loc == FRAG_RESULT_DATA0 ? dzn_unorm_bits(key->out_format) : 0,
+      .exchange_red_blue = key->exchange_red_blue,
       .padding = 0,
    };
 
