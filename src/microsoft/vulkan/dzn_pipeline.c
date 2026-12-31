@@ -1370,7 +1370,7 @@ dzn_graphics_pipeline_compile_shaders(struct dzn_device *device,
    }
 
    if (pipeline->use_gs_for_polygon_mode_point) {
-      /* TODO: Cache; handle TES */
+      /* TODO: Cache */
       struct dzn_nir_point_gs_info gs_info = {
          .cull_mode = info->pRasterizationState->cullMode,
          .front_ccw = info->pRasterizationState->frontFace == VK_FRONT_FACE_COUNTER_CLOCKWISE,
@@ -1386,7 +1386,7 @@ dzn_graphics_pipeline_compile_shaders(struct dzn_device *device,
          }
       };
       pipeline->templates.shaders[MESA_SHADER_GEOMETRY].nir =
-         dzn_nir_polygon_point_mode_gs(pipeline->templates.shaders[MESA_SHADER_VERTEX].nir,
+         dzn_nir_polygon_point_mode_gs(pipeline->templates.shaders[depth_clip_stage].nir,
                                        &gs_info);
 
       struct dxil_spirv_runtime_conf conf = {
@@ -1406,7 +1406,7 @@ dzn_graphics_pipeline_compile_shaders(struct dzn_device *device,
                  &conf, &requires_runtime_data);
 
       active_stage_mask |= (1 << MESA_SHADER_GEOMETRY);
-      memcpy(stages[MESA_SHADER_GEOMETRY].spirv_hash, stages[MESA_SHADER_VERTEX].spirv_hash, BLAKE3_KEY_LEN);
+      memcpy(stages[MESA_SHADER_GEOMETRY].spirv_hash, stages[depth_clip_stage].spirv_hash, BLAKE3_KEY_LEN);
 
       if ((active_stage_mask & (1 << MESA_SHADER_FRAGMENT)) &&
           BITSET_TEST(pipeline->templates.shaders[MESA_SHADER_FRAGMENT].nir->info.system_values_read, SYSTEM_VALUE_FRONT_FACE))
