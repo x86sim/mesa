@@ -1881,7 +1881,12 @@ dzn_graphics_pipeline_translate_rast(struct dzn_device *device,
          desc->SlopeScaledDepthBias = in_rast->depthBiasSlopeFactor;
          desc->DepthBiasClamp = in_rast->depthBiasClamp;
       }
-      desc->LineRasterizationMode = D3D12_LINE_RASTERIZATION_MODE_QUADRILATERAL_NARROW;
+      /* Without strictLines, Vulkan leaves a single-sampled line's rasterization to the driver. Aliased lines take the
+       * pixels whose diamond they exit, one a step whatever they start at; the narrow quadrilateral of a horizontal
+       * line between two rows of pixels covers the centers of neither on Intel's GPUs, and nothing is drawn.
+       */
+      desc->LineRasterizationMode = in_ms && in_ms->rasterizationSamples > 1 ?
+         D3D12_LINE_RASTERIZATION_MODE_QUADRILATERAL_NARROW : D3D12_LINE_RASTERIZATION_MODE_ALIASED;
    } else {
       static_assert(sizeof(D3D12_RASTERIZER_DESC) == sizeof(D3D12_RASTERIZER_DESC1), "Casting between these");
       D3D12_PIPELINE_STATE_SUBOBJECT_TYPE rast_type = pdev->options16.DynamicDepthBiasSupported ?
