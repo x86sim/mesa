@@ -1136,6 +1136,8 @@ struct dzn_graphics_pipeline {
 
    bool rast_disabled_from_missing_position;
    bool use_gs_for_polygon_mode_point;
+   /* Points are drawn as quads of their size by a geometry shader (dzn_nir_point_size_gs()) */
+   bool use_gs_for_point_size;
    bool needs_draw_sysvals;
 
    struct {

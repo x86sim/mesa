@@ -124,4 +124,9 @@ dxil_spirv_nir_lower_yz_flip(nir_shader *shader,
                              const struct dxil_spirv_runtime_conf *rt_conf,
                              bool *reads_sysval_ubo);
 
+/* Declares the runtime data that a shader of the driver's own reads (struct dxil_spirv_vertex_runtime_data) */
+void
+dxil_spirv_nir_add_runtime_data(nir_shader *shader,
+                                const struct dxil_spirv_runtime_conf *rt_conf);
+
 #endif

@@ -205,6 +205,10 @@ struct dxil_spirv_runtime_conf {
 
    // Affects which features can be used by the shader
    enum dxil_shader_model shader_model_max;
+
+   // Keep a vertex shader's point size as an output, for a geometry shader
+   // that draws points as quads to read; DXIL itself has no point size.
+   bool keep_point_size;
 };
 
 struct dxil_spirv_debug_options {

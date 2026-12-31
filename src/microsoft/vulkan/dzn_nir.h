@@ -162,6 +162,26 @@ struct dzn_nir_point_gs_info {
       uint32_t base_shader_register;
    } runtime_data_cbv;
 };
+
+/* The largest VkPhysicalDeviceLimits::pointSizeRange takes: a quad's side in pixels. */
+#define DZN_MAX_POINT_SIZE 1024.0f
+
+struct dzn_nir_point_size_gs_info {
+   /* Whether the viewport's height flips y: known, or read from the runtime data. */
+   bool y_flip_dynamic;
+   bool y_flip;
+   struct {
+      uint32_t register_space;
+      uint32_t base_shader_register;
+   } runtime_data_cbv;
+};
+/* Whether every point the vertex shader (as SPIR-V gives it) makes is one pixel wide, as D3D12 draws them */
+bool
+dzn_nir_points_are_pixels(nir_shader *vs);
+
+nir_shader *
+dzn_nir_point_size_gs(const nir_shader *vs, const struct dzn_nir_point_size_gs_info *info);
+
 nir_shader *
 dzn_nir_polygon_point_mode_gs(const nir_shader *vs, struct dzn_nir_point_gs_info *info);
 
