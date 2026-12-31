@@ -591,6 +591,9 @@ dzn_pipeline_get_nir_shader(struct dzn_device *device,
       .declared_read_only_images_as_srvs = !device->bindless,
       .inferred_read_only_images_as_srvs = !device->bindless,
       .force_sample_rate_shading = options->force_sample_rate_shading,
+      .f2f16_rounds_to_even =
+         ((*nir)->info.float_controls_execution_mode & FLOAT_CONTROLS_ROUNDING_MODE_RTE_FP16) &&
+         dzn_device_f2f16_rounds_to_even(device),
       .lower_view_index = options->lower_view_index,
       .lower_view_index_to_rt_layer = options->lower_view_index_to_rt_layer,
       .shader_model_max = dzn_get_shader_model(pdev),

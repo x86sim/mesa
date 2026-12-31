@@ -105,6 +105,9 @@ dzn_nir_triangle_fan_prim_restart_rewrite_index_shader(uint8_t old_index_size);
 nir_shader *
 dzn_nir_compute_stats_shader(const nir_shader_compiler_options *options);
 
+nir_shader *
+dzn_nir_f2f16_shader(const nir_shader_compiler_options *options, unsigned count);
+
 enum dzn_blit_resolve_mode {
    dzn_blit_resolve_none,
    dzn_blit_resolve_average,

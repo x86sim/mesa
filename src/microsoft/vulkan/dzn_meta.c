@@ -30,6 +30,8 @@
 #include "dxil_nir_lower_int_samplers.h"
 #include "dxil_validator.h"
 
+#include "util/half_float.h"
+
 static void
 dzn_meta_compile_shader(struct dzn_device *device, nir_shader *nir,
                         D3D12_SHADER_BYTECODE *slot)
@@ -1074,6 +1076,139 @@ dzn_meta_finish(struct dzn_device *device)
 
    dzn_meta_clears_finish(device);
    dzn_meta_blits_finish(device);
+}
+
+static void
+dzn_meta_f2f16_probe(const void *data)
+{
+   /* Ties, what is next to them, and both ends of the range, for normal and for denormal results */
+   static const uint32_t vals[] = {
+      0x3f801000, 0x3f803000, 0xbf801000, 0xbf803000, 0x3f801001, 0x3f802fff, 0xbf800fff,
+      0x33000000, 0x33000001, 0x33800000, 0x33c00000, 0xb3c00000, 0x34200000, 0x387fc000,
+      0x387fe000, 0x477fefff, 0x477ff000, 0xc77ff000, 0x7f7fffff, 0x7f800000, 0x7fc00000,
+      0x80000000, 0x3eaaaaab, 0xc0490fdb,
+   };
+   struct dzn_device *device = (struct dzn_device *)data;
+   struct dzn_physical_device *pdev =
+      container_of(device->vk.physical, struct dzn_physical_device, vk);
+
+   if (!pdev->options4.Native16BitShaderOpsSupported)
+      return;
+
+   ID3D12Resource *buf = NULL;
+   ID3D12RootSignature *root_sig = NULL;
+   ID3D12PipelineState *pso = NULL;
+   ID3D12CommandQueue *queue = NULL;
+   ID3D12CommandAllocator *alloc = NULL;
+   ID3D12GraphicsCommandList *cmdlist = NULL;
+   ID3D12Fence *fence = NULL;
+   D3D12_COMPUTE_PIPELINE_STATE_DESC desc = { 0 };
+   uint32_t *map = NULL;
+
+   glsl_type_singleton_init_or_ref();
+
+   nir_shader_compiler_options nir_opts;
+   dxil_get_nir_compiler_options(&nir_opts, dzn_get_shader_model(pdev), 16 | 32, 16 | 32);
+   nir_shader *nir = dzn_nir_f2f16_shader(&nir_opts, ARRAY_SIZE(vals));
+
+   D3D12_ROOT_PARAMETER1 root_param = {
+      .ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV,
+      .ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL,
+   };
+   D3D12_VERSIONED_ROOT_SIGNATURE_DESC root_sig_desc = {
+      .Version = D3D_ROOT_SIGNATURE_VERSION_1_1,
+      .Desc_1_1 = {
+         .NumParameters = 1,
+         .pParameters = &root_param,
+      },
+   };
+   D3D12_COMMAND_QUEUE_DESC queue_desc = { .Type = D3D12_COMMAND_LIST_TYPE_COMPUTE };
+   D3D12_HEAP_PROPERTIES heap_props =
+      dzn_ID3D12Device4_GetCustomHeapProperties(device->dev, 0, D3D12_HEAP_TYPE_READBACK);
+   D3D12_RESOURCE_DESC buf_desc = {
+      .Dimension = D3D12_RESOURCE_DIMENSION_BUFFER,
+      .Width = sizeof(vals),
+      .Height = 1,
+      .DepthOrArraySize = 1,
+      .MipLevels = 1,
+      .Format = DXGI_FORMAT_UNKNOWN,
+      .SampleDesc = { .Count = 1 },
+      .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+      .Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+   };
+
+   root_sig = dzn_device_create_root_sig(device, &root_sig_desc);
+   if (!root_sig)
+      goto out;
+
+   desc.pRootSignature = root_sig;
+   dzn_meta_compile_shader(device, nir, &desc.CS);
+
+   if (FAILED(ID3D12Device1_CreateComputePipelineState(device->dev, &desc, &IID_ID3D12PipelineState,
+                                                       (void **)&pso)) ||
+       FAILED(ID3D12Device1_CreateCommittedResource(device->dev, &heap_props, D3D12_HEAP_FLAG_NONE,
+                                                    &buf_desc, D3D12_RESOURCE_STATE_COMMON, NULL,
+                                                    &IID_ID3D12Resource, (void **)&buf)) ||
+       FAILED(ID3D12Resource_Map(buf, 0, NULL, (void **)&map)) ||
+       FAILED(ID3D12Device1_CreateCommandQueue(device->dev, &queue_desc, &IID_ID3D12CommandQueue,
+                                               (void **)&queue)) ||
+       FAILED(ID3D12Device1_CreateCommandAllocator(device->dev, queue_desc.Type,
+                                                   &IID_ID3D12CommandAllocator, (void **)&alloc)) ||
+       FAILED(ID3D12Device1_CreateCommandList(device->dev, 0, queue_desc.Type, alloc, pso,
+                                              &IID_ID3D12GraphicsCommandList, (void **)&cmdlist)) ||
+       FAILED(ID3D12Device1_CreateFence(device->dev, 0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence,
+                                        (void **)&fence)))
+      goto out;
+
+   memcpy(map, vals, sizeof(vals));
+   ID3D12GraphicsCommandList_SetComputeRootSignature(cmdlist, root_sig);
+   ID3D12GraphicsCommandList_SetComputeRootUnorderedAccessView(cmdlist, 0, ID3D12Resource_GetGPUVirtualAddress(buf));
+   ID3D12GraphicsCommandList_Dispatch(cmdlist, 1, 1, 1);
+   if (FAILED(ID3D12GraphicsCommandList_Close(cmdlist)))
+      goto out;
+
+   ID3D12CommandQueue_ExecuteCommandLists(queue, 1, (ID3D12CommandList **)&cmdlist);
+   if (FAILED(ID3D12CommandQueue_Signal(queue, fence, 1)) ||
+       FAILED(ID3D12Fence_SetEventOnCompletion(fence, 1, NULL)) ||
+       FAILED(ID3D12Device1_GetDeviceRemovedReason(device->dev)))
+      goto out;
+
+   bool to_even = true;
+   for (unsigned i = 0; i < ARRAY_SIZE(vals); i++) {
+      const uint16_t want = _mesa_float_to_half(uif(vals[i]));
+      const bool nan = (want & 0x7fff) > 0x7c00;
+      to_even &= nan ? (map[i] & 0x7fff) > 0x7c00 : map[i] == want;
+   }
+   device->f2f16.to_even = to_even;
+
+out:
+   if (fence)
+      ID3D12Fence_Release(fence);
+   if (cmdlist)
+      ID3D12GraphicsCommandList_Release(cmdlist);
+   if (alloc)
+      ID3D12CommandAllocator_Release(alloc);
+   if (queue)
+      ID3D12CommandQueue_Release(queue);
+   if (buf)
+      ID3D12Resource_Release(buf);
+   if (pso)
+      ID3D12PipelineState_Release(pso);
+   if (root_sig)
+      ID3D12RootSignature_Release(root_sig);
+   free((void *)desc.CS.pShaderBytecode);
+   ralloc_free(nir);
+   glsl_type_singleton_decref();
+}
+
+/* Whether the GPU rounds a conversion to a 16-bit float to nearest even. Asked the first time a shader wants that:
+ * without it, each conversion takes 15 instructions.
+ */
+bool
+dzn_device_f2f16_rounds_to_even(struct dzn_device *device)
+{
+   util_call_once_data(&device->f2f16.once, dzn_meta_f2f16_probe, device);
+   return device->f2f16.to_even;
 }
 
 VkResult

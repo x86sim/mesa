@@ -1141,7 +1141,9 @@ dxil_spirv_nir_passes(nir_shader *nir,
                             conf->push_constant_cbv.base_shader_register);
    }
 
-   NIR_PASS(_, nir, nir_lower_fp16_casts, nir_lower_fp16_all & ~nir_lower_fp16_rtz);
+   NIR_PASS(_, nir, nir_lower_fp16_casts, conf->f2f16_rounds_to_even ?
+            nir_lower_fp16_ru | nir_lower_fp16_rd | nir_lower_fp16_split_fp64 :
+            nir_lower_fp16_all & ~nir_lower_fp16_rtz);
    NIR_PASS(_, nir, nir_lower_alu_to_scalar, NULL, NULL);
    NIR_PASS(_, nir, nir_opt_dce);
    NIR_PASS(_, nir, dxil_nir_lower_double_math);
