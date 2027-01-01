@@ -504,6 +504,8 @@ enum intel_shader_reloc_id {
    BRW_SHADER_RELOC_PRINTF_BUFFER_ADDR_LOW,
    BRW_SHADER_RELOC_PRINTF_BUFFER_ADDR_HIGH,
    BRW_SHADER_RELOC_PRINTF_BUFFER_SIZE,
+   BRW_SHADER_RELOC_ABORT_BUFFER_ADDR_LOW,
+   BRW_SHADER_RELOC_ABORT_BUFFER_ADDR_HIGH,
    BRW_SHADER_RELOC_NULL_CACHELINE_ADDR_LOW,
    BRW_SHADER_RELOC_NULL_CACHELINE_ADDR_HIGH,
    BRW_SHADER_RELOC_SCRATCH64_SURFACE_HIGH,
@@ -686,7 +688,10 @@ struct intel_shader_info {
    /** Does this shader pull from any UBO or other constant buffers? */
    bool has_ubo_pull;
 
-   uint8_t pad0[5];
+   /** Does this shader execute systolic (DPAS) instructions? */
+   bool uses_systolic;
+
+   uint8_t pad0[4];
 
    /* Fields common to subset of stages */
    union {
@@ -725,9 +730,8 @@ struct intel_shader_info {
          uint8_t prog_spilled;
 
          bool uses_barrier;
-         bool uses_systolic;
 
-         uint8_t pad0[252];
+         uint8_t pad0[253];
       } wg; /* CS, KERNEL, TASK, MESH */
    };
 

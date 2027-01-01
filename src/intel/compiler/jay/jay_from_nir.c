@@ -912,9 +912,10 @@ emit_lsc_fence(struct nir_to_jay_state *nj,
    nir_memory_semantics semantics = nir_intrinsic_memory_semantics(intrin);
    mesa_scope scope = nir_intrinsic_memory_scope(intrin);
 
-   enum lsc_fence_scope fence_scope = scope >= SCOPE_QUEUE_FAMILY ?
-                                        LSC_FENCE_TILE :
-                                        LSC_FENCE_THREADGROUP;
+   enum lsc_fence_scope fence_scope =
+      scope >= SCOPE_CROSS_DEVICE ? LSC_FENCE_SYSTEM_RELEASE :
+      scope >= SCOPE_QUEUE_FAMILY ? LSC_FENCE_TILE :
+                                    LSC_FENCE_THREADGROUP;
    enum lsc_flush_type flush_type =
       sfid == GEN_SFID_SLM ? LSC_FLUSH_TYPE_NONE :
                              translate_flush_type(semantics);
@@ -929,7 +930,7 @@ emit_lsc_fence(struct nir_to_jay_state *nj,
        * flush_type to the appropriate value, we also need to upgrade the scope
        * to at least TILE for the flush to actually take effect.
        */
-      fence_scope = LSC_FENCE_TILE;
+      fence_scope = MAX2(fence_scope, LSC_FENCE_TILE);
    }
 
    if (!(semantics & NIR_MEMORY_RELEASE) &&
@@ -2233,7 +2234,7 @@ jay_emit_dpas(struct nir_to_jay_state *nj, nir_intrinsic_instr *intr)
             jay_type_for_glsl_base_type(nir_intrinsic_src_base_type(intr)))
       ->saturate = nir_intrinsic_saturate(intr);
 
-   nj->s->info.wg.uses_systolic = true;
+   nj->s->info.uses_systolic = true;
 }
 
 static void
@@ -5280,6 +5281,7 @@ jay_merge_shader_info(struct intel_shader_info *dst,
    assert(dst->stage == src->stage);
 
    dst->has_ubo_pull |= src->has_ubo_pull;
+   dst->uses_systolic |= src->uses_systolic;
    dst->total_scratch = MAX2(dst->total_scratch, src->total_scratch);
    dst->total_shared = MAX2(dst->total_shared, src->total_shared);
    dst->grf_used = MAX2(dst->grf_used, src->grf_used);
