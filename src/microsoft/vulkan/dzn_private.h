@@ -720,6 +720,8 @@ struct dzn_cmd_buffer_state {
          struct dzn_rendering_attachment depth, stencil;
       } attachments;
    } render;
+   /* The last depth/stencil attachment (dzn_cmd_buffer_settle_loaded_depth()) */
+   const struct dzn_image *last_depth;
    struct {
       BITSET_DECLARE(dirty, MAX_VBS);
       D3D12_VERTEX_BUFFER_VIEW views[MAX_VBS];
