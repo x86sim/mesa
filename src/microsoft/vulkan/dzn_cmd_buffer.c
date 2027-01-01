@@ -5490,6 +5490,53 @@ dzn_rendering_attachment_initial_transition(struct dzn_cmd_buffer *cmdbuf,
    }
 }
 
+/* Intel's driver under WSL (32.0.101.8991) rejects draws of a depth equal to what an earlier pipeline of the same
+ * rendering wrote, where a command buffer begins by loading the depth another one left. A way through the common layout,
+ * before the first rendering of a command buffer that loads the depth, avoids it; a barrier that stays in the layout,
+ * or that goes through the read layout, does not.
+ */
+static void
+dzn_cmd_buffer_settle_loaded_depth(struct dzn_cmd_buffer *cmdbuf, const VkRenderingInfo *info)
+{
+   UNUSED struct dzn_physical_device *pdev =
+      container_of(cmdbuf->vk.base.device->physical, struct dzn_physical_device, vk);
+   const VkRenderingAttachmentInfo *atts[] = { info->pDepthAttachment, info->pStencilAttachment };
+   const struct dzn_image *image = NULL;
+
+   for (uint32_t i = 0; i < ARRAY_SIZE(atts); i++) {
+      const VkImageAspectFlagBits aspect = i == 0 ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_STENCIL_BIT;
+      struct dzn_image_view *iview = atts[i] ? dzn_image_view_from_handle(atts[i]->imageView) : NULL;
+      if (!iview)
+         continue;
+
+      image = container_of(iview->vk.image, struct dzn_image, vk);
+#ifndef _WIN32
+      if (pdev->desc.vendor_id != 0x8086 || !cmdbuf->enhanced_barriers || image == cmdbuf->state.last_depth ||
+          atts[i]->loadOp != VK_ATTACHMENT_LOAD_OP_LOAD || (info->flags & VK_RENDERING_RESUMING_BIT) ||
+          dzn_vk_layout_to_d3d_layout(atts[i]->imageLayout, cmdbuf->type, aspect) != D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE)
+         continue;
+
+      const VkImageSubresourceRange range = {
+         .aspectMask = aspect,
+         .baseMipLevel = iview->vk.base_mip_level,
+         .levelCount = 1,
+         .baseArrayLayer = iview->vk.base_array_layer,
+         .layerCount = iview->vk.layer_count,
+      };
+      dzn_cmd_buffer_image_barrier(cmdbuf, image,
+                                   D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_ALL,
+                                   D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE, D3D12_BARRIER_ACCESS_COMMON,
+                                   D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, D3D12_BARRIER_LAYOUT_COMMON, &range);
+      dzn_cmd_buffer_image_barrier(cmdbuf, image,
+                                   D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_ALL,
+                                   D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
+                                   D3D12_BARRIER_LAYOUT_COMMON, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, &range);
+#endif
+   }
+   if (image)
+      cmdbuf->state.last_depth = image;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 dzn_CmdBeginRendering(VkCommandBuffer commandBuffer,
                       const VkRenderingInfo *pRenderingInfo)
@@ -5629,6 +5676,7 @@ dzn_CmdBeginRendering(VkCommandBuffer commandBuffer,
       }
    }
 
+   dzn_cmd_buffer_settle_loaded_depth(cmdbuf, pRenderingInfo);
    dzn_cmd_buffer_set_render_targets(cmdbuf);
 
    cmdbuf->state.multiview.num_views = MAX2(util_bitcount(pRenderingInfo->viewMask), 1);
