@@ -2840,9 +2840,16 @@ dzn_device_create(struct dzn_physical_device *pdev,
    if (device->bindless) {
       uint32_t sampler_count = MIN2(pdev->options19.MaxSamplerDescriptorHeapSize, 4000);
       device->support_static_samplers = pdev->options19.MaxSamplerDescriptorHeapSizeWithStaticSamplers >= sampler_count;
+      /* D3D12 commits the whole heap as it is made, 64 bytes a view with Intel's
+       * driver: 61 MB at the 1,000,000 views it allows. A view, a buffer view and
+       * a buffer take one or two slots each, and one that finds none fails to be
+       * made.
+       */
+      const uint32_t view_count = 1 << 18;
+      assert(view_count <= D3D12_MAX_SHADER_VISIBLE_DESCRIPTOR_HEAP_SIZE_TIER_1);
       dzn_foreach_pool_type(type) {
          uint32_t descriptor_count = type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER ?
-            sampler_count : D3D12_MAX_SHADER_VISIBLE_DESCRIPTOR_HEAP_SIZE_TIER_1;
+            sampler_count : view_count;
          result = dzn_descriptor_heap_init(&device->device_heaps[type].heap, device, type, descriptor_count, true);
          if (result != VK_SUCCESS) {
             dzn_device_destroy(device, pAllocator);
