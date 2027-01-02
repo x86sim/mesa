@@ -1782,7 +1782,7 @@ impl Kernel {
                     .resource_create_buffer(printf_size, ResourceType::Staging, PIPE_BIND_GLOBAL, 0)
                     .unwrap();
 
-                let init_data: [u8; 1] = [4];
+                let init_data: [u8; 4] = 4u32.to_ne_bytes();
                 ctx.buffer_subdata(&buf, 0, init_data.as_ptr().cast(), init_data.len() as u32);
 
                 printf_buf = Some(buf);
@@ -2047,7 +2047,8 @@ impl Kernel {
                 let length = u32::from_ne_bytes(*extract(&mut buf));
 
                 // update our slice to make sure we don't go out of bounds
-                buf = &buf[0..(length - 4) as usize];
+                let data_len = (length as usize).saturating_sub(4).min(buf.len());
+                buf = &buf[0..data_len];
                 if let Some(pf) = &nir_kernel_build.printf_info {
                     pf.u_printf(buf)
                 }
