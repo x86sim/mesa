@@ -323,7 +323,7 @@ optimizations += [
    (('fmulz(nsz)', 'a(is_finite)', 'b(is_finite)'), ('fmul', a, b)),
    (('fmulz', a, a), ('fmul', a, a)),
    (('ffmaz(nsz)', a, 'b(is_finite_not_zero)', c), ('ffma', a, b, c)),
-   (('ffmaz', 'a(is_finite)', 'b(is_finite)', c), ('ffma', a, b, c)),
+   (('ffmaz(nsz)', 'a(is_finite)', 'b(is_finite)', c), ('ffma', a, b, c)),
    (('ffmaz', a, a, b), ('ffma', a, a, b)),
    (('imul', a, 0), 0),
    (('imul24_relaxed', a, 0), 0),
@@ -477,9 +477,9 @@ optimizations += [
     (('iand(is_only_used_as_float)', a, '#b(uint)'), ('fabs', a),
      when('a->bit_size >= 16 && b == BITFIELD64_MASK(a->bit_size - 1)'), TestStatus.UNSUPPORTED),
     (('ixor(is_only_used_as_float)', a, '#b(uint)'), ('fneg', a),
-     when('a->bit_size >= 16 && b == BITFIELD64_BIT(a->bit_size - 1)'), TestStatus.UNSUPPORTED),
+     when('a->bit_size >= 16 && b == BITFIELD64_BIT(a->bit_size - 1)')),
     (('ior(is_only_used_as_float)', a, '#b(uint)'), ('fneg', ('fabs', a)),
-     when('a->bit_size >= 16 && b == BITFIELD64_BIT(a->bit_size - 1)'), TestStatus.UNSUPPORTED),
+     when('a->bit_size >= 16 && b == BITFIELD64_BIT(a->bit_size - 1)')),
 ]
 
 # Shorthand for the expansion of just the dot product part of the [iu]dp4a
@@ -999,10 +999,10 @@ optimizations.extend([
    (('flt', ('fmin', c, ('fneg', ('fadd', ('b2f', 'a@1'), ('b2f', 'b@1')))), 0.0),
     ('ior', ('flt', c, 0.0), ('ior', a, b))),
 
-   (('flt(nnan,ninf)', ('fadd', a, b), a), ('flt', b, 0.0)),
-   (('fge(nnan,ninf)', ('fadd', a, b), a), ('fge', b, 0.0)),
-   (('feq(nnan,ninf)', ('fadd', a, b), a), ('feq', b, 0.0)),
-   (('fneu(nnan,ninf)', ('fadd', a, b), a), ('fneu', b, 0.0)),
+   (('flt(nnan,ninf)', ('fadd(contract)', a, b), a), ('flt', b, 0.0)),
+   (('fge(nnan,ninf)', ('fadd(contract)', a, b), a), ('fge', b, 0.0)),
+   (('feq(nnan,ninf)', ('fadd(contract)', a, b), a), ('feq', b, 0.0)),
+   (('fneu(nnan,ninf)', ('fadd(contract)', a, b), a), ('fneu', b, 0.0)),
    (('flt',  ('~fadd(is_used_once)', a, '#b(is_finite)'), '#c(is_finite)'), ('flt', a,  ('fadd', c, ('fneg', b)))),
    (('fge',  ('~fadd(is_used_once)', a, '#b(is_finite)'), '#c(is_finite)'), ('fge', a,  ('fadd', c, ('fneg', b)))),
    (('feq',  ('~fadd(is_used_once)', a, '#b(is_finite)'), '#c(is_finite)'), ('feq', a,  ('fadd', c, ('fneg', b)))),
@@ -1413,7 +1413,7 @@ for s in [16, 32, 64]:
        (('~f2i{}'.format(s), ('f2f', a)), ('f2i{}'.format(s), a)),
 
        # HLSL's sign function returns an integer
-       (('i2f{}'.format(s), ('f2i', ('fsign', 'a@{}'.format(s)))), ('fsign', a)),
+       (('i2f{}(nsz)'.format(s), ('f2i', ('fsign', 'a@{}'.format(s)))), ('fsign', a)),
     ])
 
     if s == 32:
@@ -1961,18 +1961,34 @@ optimizations.extend([
    (('uror@32', a, b), ('ior', ('ushr', a, b), ('ishl', a, ('ineg', b))), '!options->has_rotate32'),
    (('uror@64', a, b), ('ior', ('ushr', a, b), ('ishl', a, ('ineg', b)))),
 
-   (('bitfield_select', 0xff000000, ('ishl', 'b@32', 24), ('ushr', a, 8)),  ('shfr', b, a, 8),  'options->has_shfr32'),
-   (('bitfield_select', 0xffff0000, ('ishl', 'b@32', 16), ('ushr', a, 16)), ('shfr', b, a, 16), 'options->has_shfr32'),
-   (('bitfield_select', 0xffffff00, ('ishl', 'b@32', 8),  ('ushr', a, 24)), ('shfr', b, a, 24), 'options->has_shfr32'),
-   (('bitfield_select', 0x00ffffff, ('ushr', a, 8),  ('ishl', 'b@32', 24)), ('shfr', b, a, 8),  'options->has_shfr32'),
-   (('bitfield_select', 0x0000ffff, ('ushr', a, 16), ('ishl', 'b@32', 16)), ('shfr', b, a, 16), 'options->has_shfr32'),
-   (('bitfield_select', 0x000000ff, ('ushr', a, 24), ('ishl', 'b@32', 8)),  ('shfr', b, a, 24), 'options->has_shfr32'),
-   (('ior', ('ishl', 'b@32', 24), ('ushr', a, 8)),  ('shfr', b, a, 8),  'options->has_shfr32'),
-   (('ior', ('ishl', 'b@32', 16), ('ushr', a, 16)), ('shfr', b, a, 16), 'options->has_shfr32'),
-   (('ior', ('ishl', 'b@32', 8),  ('ushr', a, 24)), ('shfr', b, a, 24), 'options->has_shfr32'),
+   (('bitfield_select@32', '#e(uint,is_const_bfm)', ('ishl', b, '#c(uint)'), ('ushr', a, '#d(uint)')),
+    ('shfr', b, a, d),  'options->has_shfr32',
+    when('(c & 0x1f) + (d & 0x1f) == 32 && (e & 0x80000000) != 0 && util_bitcount64(e) == d')),
+
+   (('bitfield_select@32', '#e(uint,is_const_bfm)', ('ushr', a, '#d(uint)'), ('ishl', b, '#c(uint)')),
+    ('shfr', b, a, d), 'options->has_shfr32',
+    when('(c & 0x1f) + (d & 0x1f) == 32 && (e & 0x1) != 0 && util_bitcount64(e) == c')),
+
+   (('bitfield_select@32', '#e(uint,is_const_bfm)', ('ishr', a, '#d(uint)'), ('ishl', b, '#c(uint)')),
+    ('shfr', b, a, d), 'options->has_shfr32',
+    when('(c & 0x1f) + (d & 0x1f) == 32 && (e & 0x1) != 0 && util_bitcount64(e) == c')),
+
+   (('ior@32', ('ishl', b, '#c(uint)'), ('ushr', a, '#d(uint)')),
+    ('shfr', b, a, d),  'options->has_shfr32',
+    when('(c & 0x1f) + (d & 0x1f) == 32')),
+
+   (('iadd@32', ('ishl', b, '#c(uint)'), ('ushr', a, '#d(uint)')),
+    ('shfr', b, a, d),  'options->has_shfr32',
+    when('(c & 0x1f) + (d & 0x1f) == 32')),
+
+   (('ixor@32', ('ishl', b, '#c(uint)'), ('ushr', a, '#d(uint)')),
+    ('shfr', b, a, d),  'options->has_shfr32',
+    when('(c & 0x1f) + (d & 0x1f) == 32')),
+
    (('bcsel', ('ieq', ('iand', c, 0x1f), 0), a, ('ior', ('ishl', 'b@32', ('ineg', c)), ('ushr@32', a, c))), ('shfr', b, a, c), 'options->has_shfr32'),
    (('bcsel', ('ine', ('iand', c, 0x1f), 0), ('ior', ('ishl', 'b@32', ('ineg', c)), ('ushr@32', a, c)), a), ('shfr', b, a, c), 'options->has_shfr32'),
    (('ior', ('ishl', 'a@32', ('ineg', b)), ('ushr@32', a, b)), ('shfr', a, a, b), 'options->has_shfr32 && !options->has_rotate32'),
+   (('ior', ('ishl', 'a@32', b), ('ushr@32', a, ('ineg', b))), ('shfr', a, a, ('ineg', b)), 'options->has_shfr32 && !options->has_rotate32'),
 
    # bfi(X, a, b) = (b & ~X) | (a & X)
    # If X = ~0: (b & 0) | (a & 0xffffffff) = a
@@ -2870,20 +2886,12 @@ optimizations.extend([
    (('umul24_relaxed', a, b), ('imul', a, b), '!options->has_mul24_relaxed && !options->has_umul24'),
 
    (('imad24_ir3', a, b, 0), ('imul24', a, b)),
-   (('imad24_ir3', a, 0, c), (c)),
-   (('imad24_ir3', a, 1, c), ('iadd', a, c)), # this is not correct -- a's sign extension gets dropped.
+   (('imad24_ir3', a, 0, c), c),
 
    # if first two srcs are const, crack apart the imad so constant folding
    # can clean up the imul:
-   # TODO ffma should probably get a similar rule:
    (('imad24_ir3', '#a', '#b', c), ('iadd', ('imul24', a, b), c)),
-
-   # These will turn 24b address/offset calc back into 32b shifts, but
-   # it should be safe to get back some of the bits of precision that we
-   # already decided were no necessary:
-   (('imul24', a, '#b@32(is_pos_power_of_two)'), ('ishl', a, ('find_lsb', b)), '!options->lower_bitops'),
-   (('imul24', a, '#b@32(is_neg_power_of_two)'), ('ineg', ('ishl', a, ('find_lsb', ('iabs', b)))), '!options->lower_bitops'),
-   (('imul24', a, 0), (0)),
+   (('imul24', a, 0), 0),
 
    (('imul_high@16', a, b), ('u2u16', ('ishr', ('imul24_relaxed', ('i2i32', a), ('i2i32', b)), 16)), 'options->lower_mul_high16'),
    (('umul_high@16', a, b), ('u2u16', ('ushr', ('umul24_relaxed', ('u2u32', a), ('u2u32', b)), 16)), 'options->lower_mul_high16'),
@@ -3972,14 +3980,13 @@ late_optimizations.extend([
                            0.0))), 'options->lower_fround_even'),
 
    # b = 2, c = -1 and variants are common for expanding values stored in a
-   # texture from [0,1] to [-1,1]. The addition of the `isnormal(c)` clause
-   # causes the unit tests to be unsupported (instead of passing).
-   (('~ffma@32', a, '#b(float)', '#c(float)'), ('flrp', c, ('fneg', c),          a ), '!options->lower_flrp32', when('isnormal(c) && b == -2.0 * c'), TestStatus.UNSUPPORTED),
-   (('~ffma@32', a, '#b(float)', '#c(float)'), ('flrp', c, ('fneg', c), ('fneg', a)), '!options->lower_flrp32', when('isnormal(c) && b ==  2.0 * c'), TestStatus.UNSUPPORTED),
-   (('~fmad@32', a, '#b(float)', '#c(float)'), ('flrp', c, ('fneg', c),          a ), '!options->lower_flrp32', when('isnormal(c) && b == -2.0 * c'), TestStatus.UNSUPPORTED),
-   (('~fmad@32', a, '#b(float)', '#c(float)'), ('flrp', c, ('fneg', c), ('fneg', a)), '!options->lower_flrp32', when('isnormal(c) && b ==  2.0 * c'), TestStatus.UNSUPPORTED),
-   (('~fadd@32', ('fmul(is_used_once)', a, '#b(float)'), '#c(float)'), ('flrp', c, ('fneg', c),          a ), '!options->lower_flrp32', when('isnormal(c) && b == -2.0 * c'), TestStatus.UNSUPPORTED),
-   (('~fadd@32', ('fmul(is_used_once)', a, '#b(float)'), '#c(float)'), ('flrp', c, ('fneg', c), ('fneg', a)), '!options->lower_flrp32', when('isnormal(c) && b ==  2.0 * c'), TestStatus.UNSUPPORTED),
+   # texture from [0,1] to [-1,1].
+   (('~ffma@32', a, '#b(float)', '#c(float)'), ('flrp', c, ('fneg', c),          a ), '!options->lower_flrp32', when('isnormal(c) && b == -2.0 * c')),
+   (('~ffma@32', a, '#b(float)', '#c(float)'), ('flrp', c, ('fneg', c), ('fneg', a)), '!options->lower_flrp32', when('isnormal(c) && b ==  2.0 * c')),
+   (('~fmad@32', a, '#b(float)', '#c(float)'), ('flrp', c, ('fneg', c),          a ), '!options->lower_flrp32', when('isnormal(c) && b == -2.0 * c')),
+   (('~fmad@32', a, '#b(float)', '#c(float)'), ('flrp', c, ('fneg', c), ('fneg', a)), '!options->lower_flrp32', when('isnormal(c) && b ==  2.0 * c')),
+   (('~fadd@32', ('fmul(is_used_once)', a, '#b(float)'), '#c(float)'), ('flrp', c, ('fneg', c),          a ), '!options->lower_flrp32', when('isnormal(c) && b == -2.0 * c')),
+   (('~fadd@32', ('fmul(is_used_once)', a, '#b(float)'), '#c(float)'), ('flrp', c, ('fneg', c), ('fneg', a)), '!options->lower_flrp32', when('isnormal(c) && b ==  2.0 * c')),
 
     # flrp(a, b, a)
     # a*(1-a) + b*a
@@ -4016,7 +4023,7 @@ late_optimizations.extend([
    # Putting this in 'optimizations' interferes with the bcsel(a, op(b, c),
    # op(b, d)) => op(b, bcsel(a, c, d)) transformations.  I do not know why.
    (('bcsel@32', ('feq', ('fsqrt', 'a(is_a_number_not_negative)'), 0.0), intBitsToFloat(0x7f7fffff), ('frsq', a)),
-    ('fmin', ('frsq', a), intBitsToFloat(0x7f7fffff))),
+    ('fmin(preserve_nan_inf)', ('frsq(preserve_nan_inf_sz)', ('fabs(preserve_nan_inf_sz)', a)), intBitsToFloat(0x7f7fffff))),
 ])
 
 # Things that look like DPH in the source shader may get expanded to
@@ -4237,8 +4244,8 @@ late_optimizations.extend([
    (('bitnz', ('inot', a), b), ('bitz', a, b)),
    (('bitz', ('inot', a), b), ('bitnz', a, b)),
 
-   (('ine', ('iand(is_used_once)', a, '#b(int,is_const_bfm)'), 0), ('ult', ('inot', b), a), when('b < 0 && a->bit_size > 1'), TestStatus.UNSUPPORTED),
-   (('ieq', ('iand(is_used_once)', a, '#b(int,is_const_bfm)'), 0), ('uge', ('inot', b), a), when('b < 0 && a->bit_size > 1'), TestStatus.UNSUPPORTED),
+   (('ine', ('iand(is_used_once)', a, '#b(int,is_const_bfm)'), 0), ('ult', ('inot', b), a), when('b < 0 && a->bit_size > 1')),
+   (('ieq', ('iand(is_used_once)', a, '#b(int,is_const_bfm)'), 0), ('uge', ('inot', b), a), when('b < 0 && a->bit_size > 1')),
    (('ine', ('iand(is_used_once)', 'a@32', 0x00ff00), 0), ('ine', ('extract_u8', a, 1), 0), '!options->lower_extract_byte'),
    (('ieq', ('iand(is_used_once)', 'a@32', 0x00ff00), 0), ('ieq', ('extract_u8', a, 1), 0), '!options->lower_extract_byte'),
    (('ine', ('iand(is_used_once)', 'a@32', 0xff0000), 0), ('ine', ('extract_u8', a, 2), 0), '!options->lower_extract_byte'),

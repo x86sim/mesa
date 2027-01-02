@@ -261,7 +261,7 @@ OpenCL.
      """)
 
 unop("isign", tint, "(src0 == 0) ? 0 : ((src0 > 0) ? 1 : -1)")
-unop("iabs", tint, "(src0 < 0) ? -src0 : src0")
+unop("iabs", tint, "(src0 < 0 && src0 != u_intN_min(bit_size)) ? -src0 : src0")
 unop("fabs", tfloat, "fabs(src0)")
 unop("fsat", tfloat, ("util_min_num(util_max_num(src0, 0.0), 1.0)"))
 unop("frcp", tfloat, "bit_size == 64 ? 1.0 / src0 : 1.0f / src0")
@@ -855,7 +855,7 @@ Multiply low 16-bits of the sources, with zero extension, producing a 32-bit
 result
       """)
 
-binop("imul_32x16", tint32, "", "src0 * (int16_t) src1",
+binop("imul_32x16", tint32, "", "(uint32_t)src0 * (uint32_t)(int16_t) src1",
       description = "Multiply 32-bits with low 16-bits, with sign extension")
 binop("umul_32x16", tuint32, "", "src0 * (uint16_t) src1",
       description = "Multiply 32-bits with low 16-bits, with zero extension")
@@ -1272,7 +1272,7 @@ triop("flrp", tfloat, "", "src0 * (1 - src2) + src1 * src2")
 triop("iadd3", tint, _2src_commutative, "(uint64_t)src0 + (uint64_t)src1 + (uint64_t)src2",
       description = "Ternary addition")
 
-triop("imad", tint, _2src_commutative, "src0 * src1 + src2",
+triop("imad", tint, _2src_commutative, "(uint64_t)src0 * (uint64_t)src1 + (uint64_t)src2",
       description = "Integer multiply-add")
 
 csel_description = """
@@ -1533,7 +1533,7 @@ dst.p = src15.x;
 # sources, such that lower precision integer multiplies can be used.
 # This is useful on hw that has 24b or perhaps 16b integer multiply
 # instructions.
-binop("amul", tint, _2src_commutative + associative, "src0 * src1")
+binop("amul", tint, _2src_commutative + associative, "(uint64_t)src0 * (uint64_t)src1")
 
 # ir3-specific instruction that maps directly to mul-add shift high mix,
 # (IMADSH_MIX16 i.e. al * bh << 16 + c). It is used for lowering integer
@@ -1761,7 +1761,7 @@ signed value for its bit size.  The result is undefined otherwise.
 
 # Intel multiply-adds
 opcode("imad_32x16_intel", 0, tint32, [0, 0, 0], [tint32, tint16, tint32],
-       False, "", "(src0 * src1) + src2",
+       False, "", "((uint32_t)src0 * (uint32_t)src1) + (uint32_t)src2",
       description = "Multiply 32-bits with 16-bits, with sign extension, then add a 32-bit value")
 opcode("umad_32x16_intel", 0, tuint32, [0, 0, 0], [tuint32, tuint16, tuint32],
        False, "", "(src0 * src1) + src2",
@@ -1815,7 +1815,7 @@ binop("umul24", tint32, _2src_commutative,
 
 # relaxed versions of the above, which assume input is in the 24bit range (no clamping).
 binop("imul24_relaxed", tint32, _2src_commutative, """
-dst = src0 * src1;
+dst = (uint32_t)src0 * (uint32_t)src1;
 if (util_mask_sign_extend(src0, 24) != src0 || util_mask_sign_extend(src1, 24) != src1)
     poison = true;
 """)
@@ -1977,14 +1977,14 @@ unop_convert("unpack_half_x_dxil", tfloat32, tuint32,
 # the resulting vectors.  src2 is added to the result of the dot-product.
 opcode("sdot_4x8_iadd", 0, tint32, [0, 0, 0], [tuint32, tuint32, tint32],
        False, _2src_commutative, """
-   const int32_t v0x = (int8_t)(src0      );
-   const int32_t v0y = (int8_t)(src0 >>  8);
-   const int32_t v0z = (int8_t)(src0 >> 16);
-   const int32_t v0w = (int8_t)(src0 >> 24);
-   const int32_t v1x = (int8_t)(src1      );
-   const int32_t v1y = (int8_t)(src1 >>  8);
-   const int32_t v1z = (int8_t)(src1 >> 16);
-   const int32_t v1w = (int8_t)(src1 >> 24);
+   const int64_t v0x = (int8_t)(src0      );
+   const int64_t v0y = (int8_t)(src0 >>  8);
+   const int64_t v0z = (int8_t)(src0 >> 16);
+   const int64_t v0w = (int8_t)(src0 >> 24);
+   const int64_t v1x = (int8_t)(src1      );
+   const int64_t v1y = (int8_t)(src1 >>  8);
+   const int64_t v1z = (int8_t)(src1 >> 16);
+   const int64_t v1w = (int8_t)(src1 >> 24);
 
    dst = (v0x * v1x) + (v0y * v1y) + (v0z * v1z) + (v0w * v1w) + src2;
 """)
@@ -2013,10 +2013,10 @@ opcode("udot_4x8_uadd", 0, tuint32, [0, 0, 0], [tuint32, tuint32, tuint32],
 # and source 1 mean that this opcode is not 2-source commutative
 opcode("sudot_4x8_iadd", 0, tint32, [0, 0, 0], [tuint32, tuint32, tint32],
        False, "", """
-   const int32_t v0x = (int8_t)(src0      );
-   const int32_t v0y = (int8_t)(src0 >>  8);
-   const int32_t v0z = (int8_t)(src0 >> 16);
-   const int32_t v0w = (int8_t)(src0 >> 24);
+   const int64_t v0x = (int8_t)(src0      );
+   const int64_t v0y = (int8_t)(src0 >>  8);
+   const int64_t v0z = (int8_t)(src0 >> 16);
+   const int64_t v0w = (int8_t)(src0 >> 24);
    const uint32_t v1x = (uint8_t)(src1      );
    const uint32_t v1y = (uint8_t)(src1 >>  8);
    const uint32_t v1z = (uint8_t)(src1 >> 16);
@@ -2084,10 +2084,10 @@ opcode("sudot_4x8_iadd_sat", 0, tint32, [0, 0, 0], [tuint32, tuint32, tint32],
 # the resulting vectors.  src2 is added to the result of the dot-product.
 opcode("sdot_2x16_iadd", 0, tint32, [0, 0, 0], [tuint32, tuint32, tint32],
        False, _2src_commutative, """
-   const int32_t v0x = (int16_t)(src0      );
-   const int32_t v0y = (int16_t)(src0 >> 16);
-   const int32_t v1x = (int16_t)(src1      );
-   const int32_t v1y = (int16_t)(src1 >> 16);
+   const int64_t v0x = (int16_t)(src0      );
+   const int64_t v0y = (int16_t)(src0 >> 16);
+   const int64_t v1x = (int16_t)(src1      );
+   const int64_t v1y = (int16_t)(src1 >> 16);
 
    dst = (v0x * v1x) + (v0y * v1y) + src2;
 """)
